@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>IBKR Swing Options Scanner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">⎯⎯</span>
+      <div>
+        <h1>IBKR Swing Options Scanner</h1>
+        <p class="sub">Trend &middot; pullback/rally &middot; IV rank 8/13/26/52w &middot; ATM-chain tradability</p>
+      </div>
+    </div>
+    <div class="conn">
+      <span class="dot" id="connDot"></span>
+      <span id="connText">IBKR {{ defaults.ib_host }}:{{ defaults.ib_port }}</span>
+    </div>
+  </header>
+
+  <div class="health-bar" id="healthBar"></div>
+
+  <section class="controls">
+    <div class="control">
+      <label>Symbols override
+        <span class="hint">(blank &rarr; use universe.txt)</span>
+      </label>
+      <input id="symbols" type="text" placeholder="e.g. AAPL TSLA NVDA" />
+    </div>
+
+    <div class="control small">
+      <label>Mode</label>
+      <select id="scan_mode">
+        <option value="pullback" {% if defaults.scan_mode == 'pullback' %}selected{% endif %}>Pullback (trend)</option>
+        <option value="extreme"  {% if defaults.scan_mode == 'extreme'  %}selected{% endif %}>Extreme (contrarian)</option>
+      </select>
+    </div>
+
+    <div class="control small">
+      <label>CALL RSI band</label>
+      <div class="row-inputs">
+        <input id="call_rsi_min" type="number" step="0.5" value="{{ defaults.call_rsi_min }}" />
+        <input id="call_rsi_max" type="number" step="0.5" value="{{ defaults.call_rsi_max }}" />
+      </div>
+    </div>
+    <div class="control small">
+      <label>PUT RSI band</label>
+      <div class="row-inputs">
+        <input id="put_rsi_min" type="number" step="0.5" value="{{ defaults.put_rsi_min }}" />
+        <input id="put_rsi_max" type="number" step="0.5" value="{{ defaults.put_rsi_max }}" />
+      </div>
+    </div>
+
+    <div class="control small">
+      <label>S/R prox %</label>
+      <input id="sr_proximity_pct" type="number" step="0.005" value="{{ defaults.sr_proximity_pct }}" />
+    </div>
+    <div class="control small">
+      <label>Max IV rank</label>
+      <input id="max_iv_rank_for_buying" type="number" step="1" value="{{ defaults.max_iv_rank_for_buying }}" />
+    </div>
+    <div class="control small">
+      <label>Primary IV lb</label>
+      <select id="primary_iv_lookback_weeks">
+        <option value="8">8w</option>
+        <option value="13">13w</option>
+        <option value="26" selected>26w</option>
+        <option value="52">52w</option>
+      </select>
+    </div>
+    <div class="control small">
+      <label>Min ATR%</label>
+      <input id="min_atr_pct" type="number" step="0.001" value="{{ defaults.min_atr_pct }}" />
+    </div>
+    <div class="control small">
+      <label>Min ADV ($)</label>
+      <input id="min_adv_usd" type="number" step="1000000" value="{{ defaults.min_adv_usd }}" />
+    </div>
+    <div class="control small">
+      <label>Earn cooldown (d)</label>
+      <input id="earnings_cooldown_days" type="number" step="1" value="{{ defaults.earnings_cooldown_days }}" />
+    </div>
+    <div class="control small">
+      <label>Top N</label>
+      <input id="top_n" type="number" step="1" value="{{ defaults.top_n }}" />
+    </div>
+    <div class="control small inline">
+      <label class="chk">
+        <input id="enrich_options" type="checkbox" {% if defaults.enrich_options %}checked{% endif %} />
+        Enrich ATM ~35 DTE
+      </label>
+    </div>
+    <div class="control small inline">
+      <label class="chk">
+        <input id="force_refresh" type="checkbox" />
+        Force refresh (skip cache)
+      </label>
+    </div>
+
+    <button id="scanBtn" class="btn primary">Run Scan</button>
+    <button id="cancelBtn" class="btn ghost" disabled>Abort</button>
+  </section>
+
+  <section class="progress-wrap" id="progressWrap" hidden>
+    <div class="progress-top">
+      <div class="progress-label">
+        <strong id="progressPhase">Idle</strong>
+        <span id="progressDetail"></span>
+      </div>
+      <div class="progress-counts">
+        <span id="progressCount">0 / 0</span>
+      </div>
+    </div>
+    <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+
+    <div class="log" id="log"></div>
+  </section>
+
+  <section class="results" id="results" hidden>
+    <div class="tabs">
+      <button class="tab active" data-tab="puts">
+        <span class="dot put"></span> PUT candidates <small id="putsCount">0</small>
+      </button>
+      <button class="tab" data-tab="calls">
+        <span class="dot call"></span> CALL candidates <small id="callsCount">0</small>
+      </button>
+      <button class="tab" data-tab="all">
+        All scanned <small id="allCount">0</small>
+      </button>
+      <div class="tab-spacer"></div>
+      <button id="exportBtn" class="btn ghost small">Export CSV</button>
+    </div>
+
+    <div class="tab-pane active" id="pane-puts">
+      <div id="putsFilteredBanner" class="filtered-banner" hidden></div>
+      <div id="putsTable"></div>
+    </div>
+    <div class="tab-pane" id="pane-calls">
+      <div id="callsFilteredBanner" class="filtered-banner" hidden></div>
+      <div id="callsTable"></div>
+    </div>
+    <div class="tab-pane" id="pane-all">
+      <div id="allTable"></div>
+    </div>
+  </section>
+
+  <section class="triggers" id="triggersPanel">
+    <div class="trig-head">
+      <div class="trig-title">
+        <span class="dot" id="trigDot"></span>
+        <strong>Intraday trigger engine</strong>
+        <small id="trigSubtitle">idle</small>
+      </div>
+      <div class="trig-actions">
+        <button id="trigStartBtn"  class="btn ghost small">Start</button>
+        <button id="trigStopBtn"   class="btn ghost small">Stop</button>
+        <button id="trigTestTgBtn" class="btn ghost small">Test Telegram</button>
+        <button id="trigClearWlBtn" class="btn ghost small">Clear watchlist</button>
+      </div>
+    </div>
+
+    <div class="sched-head" id="schedHead">
+      <div class="sched-title">
+        <span class="dot" id="schedDot"></span>
+        <strong>Scheduled scans</strong>
+        <small id="schedSubtitle">—</small>
+      </div>
+      <div class="sched-actions">
+        <button id="schedStartBtn" class="btn ghost small">Start</button>
+        <button id="schedStopBtn"  class="btn ghost small">Stop</button>
+        <button id="schedRunBtn"   class="btn ghost small">Run now</button>
+      </div>
+    </div>
+
+    <div class="trig-grid">
+      <div class="trig-block">
+        <h4>Watchlist <small id="wlCount">0</small></h4>
+        <div id="watchlistTable"></div>
+      </div>
+      <div class="trig-block">
+        <h4>Recent alerts <small id="alertsCount">0</small></h4>
+        <div id="alertsFeed" class="alerts-feed"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="backtest" id="backtestPanel">
+    <div class="bt-head">
+      <div class="bt-title">
+        <strong>Backtest (Tier 3)</strong>
+        <small id="btSubtitle">inspect historical scanner output</small>
+      </div>
+    </div>
+
+    <div class="bt-controls">
+      <div class="control small">
+        <label>Start</label>
+        <input id="btStart" type="date" />
+      </div>
+      <div class="control small">
+        <label>End</label>
+        <input id="btEnd" type="date" />
+      </div>
+      <div class="control small">
+        <label>Top-N / side</label>
+        <input id="btTopN" type="number" step="1" value="10" />
+      </div>
+      <div class="control small">
+        <label>Label (optional)</label>
+        <input id="btLabel" type="text" placeholder="e.g. SP100 H2-2025" />
+      </div>
+      <div class="control small" title="Daily SMA period used to classify trend as up/down/flat. Default from .env (typically 50). Try 100 for a longer-horizon trend view.">
+        <label>Trend SMA</label>
+        <input id="btTrendSma" type="number" step="1" min="10" max="400" placeholder="default" />
+      </div>
+      <div class="control small" title="Bars used to measure the SMA slope. Default from .env (typically 10).">
+        <label>Slope window</label>
+        <input id="btTrendSlope" type="number" step="1" min="3" max="60" placeholder="default" />
+      </div>
+      <button id="btRunBtn" class="btn primary">Run signal walk</button>
+      <button id="btRefreshBtn" class="btn ghost small">Refresh runs</button>
+      <span class="bt-divider"></span>
+      <div class="control small">
+        <label>Forward days</label>
+        <input id="btFwdDays" type="number" step="1" value="30" />
+      </div>
+      <button id="btReplayBtn" class="btn" disabled title="Select a run first">Run intraday replay</button>
+    </div>
+
+    <div class="bt-progress" id="btProgress" hidden>
+      <div class="progress-top">
+        <div class="progress-label">
+          <strong id="btProgPhase">signal walk</strong>
+          <span id="btProgDetail"></span>
+        </div>
+        <div class="progress-counts">
+          <span id="btProgCount">0 / 0</span>
+        </div>
+      </div>
+      <div class="progress-bar"><div id="btProgFill" class="progress-fill"></div></div>
+    </div>
+
+    <div class="bt-grid">
+      <div class="bt-block">
+        <h4>Runs <small id="btRunsCount">0</small></h4>
+        <div id="btRunsList"></div>
+      </div>
+      <div class="bt-block">
+        <h4>Candidates
+          <small id="btCandMeta"></small>
+          <select id="btDateSel"></select>
+          <select id="btSideSel">
+            <option value="">both sides</option>
+            <option value="call">calls</option>
+            <option value="put">puts</option>
+          </select>
+        </h4>
+        <div id="btCandTable"></div>
+        <div id="btCandPager" class="bt-pager" hidden></div>
+      </div>
+    </div>
+
+    <div class="bt-summary-block" id="btSummaryBlock" hidden>
+      <h4>Run summary <small id="btSummaryMeta"></small></h4>
+      <div id="btSummaryBody"></div>
+    </div>
+
+    <div class="bt-grid bt-results" id="btResultsBlock" hidden>
+      <div class="bt-block">
+        <h4>Aggregates <small id="btAggMeta"></small></h4>
+        <div id="btAggTables"></div>
+      </div>
+      <div class="bt-block">
+        <h4>Trades <small id="btTradesMeta"></small>
+          <select id="btTradeSideSel">
+            <option value="">all sides</option>
+            <option value="call">calls</option>
+            <option value="put">puts</option>
+          </select>
+          <select id="btTradeProfileSel">
+            <option value="">all profiles</option>
+            <option value="pullback">pullback</option>
+            <option value="breakout">breakout</option>
+            <option value="squeeze">squeeze</option>
+          </select>
+        </h4>
+        <div id="btTradesTable"></div>
+        <div id="btTradesPager" class="bt-pager" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>Primary IV lookback: <b id="primaryLbLabel">26w</b></span>
+    <span id="cacheStats" class="cache-stats">cache: …</span>
+    <span>
+      <button id="clearCacheBtn" class="btn ghost small">Clear cache</button>
+      <span id="lastScanTs" style="margin-left:12px">—</span>
+    </span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

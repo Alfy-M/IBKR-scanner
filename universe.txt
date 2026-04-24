@@ -1,0 +1,126 @@
+# Default universe of highly liquid US optionable stocks / ETFs.
+# Edit freely. Blank lines and lines starting with '#' are ignored.
+
+# --- Mega caps / FAANG+ ---
+AAPL
+MSFT
+GOOGL
+AMZN
+META
+NVDA
+TSLA
+AVGO
+AMD
+NFLX
+
+# --- Semiconductors ---
+INTC
+QCOM
+MU
+TSM
+ASML
+ARM
+SMCI
+
+# --- Finance ---
+JPM
+BAC
+WFC
+GS
+MS
+C
+BLK
+SCHW
+COF
+
+# --- Mega ETFs / Index ---
+SPY
+QQQ
+IWM
+DIA
+XLK
+XLF
+XLE
+XLV
+XLY
+XLI
+SMH
+ARKK
+TLT
+HYG
+GLD
+SLV
+USO
+
+# --- Energy ---
+XOM
+CVX
+OXY
+SLB
+COP
+MRO
+DVN
+MPC
+PSX
+
+# --- Consumer ---
+WMT
+HD
+LOW
+COST
+MCD
+NKE
+SBUX
+DIS
+TGT
+LULU
+
+# --- Healthcare / Biotech ---
+LLY
+UNH
+JNJ
+PFE
+MRK
+ABBV
+MRNA
+BMY
+GILD
+ABT
+
+# --- Industrials / Transport ---
+BA
+CAT
+GE
+HON
+UPS
+FDX
+DE
+LMT
+RTX
+
+# --- Comm / Internet ---
+CRM
+ORCL
+ADBE
+NOW
+SHOP
+PYPL
+UBER
+ABNB
+SNOW
+PLTR
+COIN
+
+# --- Misc high-IV movers often worth scanning ---
+BABA
+NIO
+RIVN
+LCID
+GME
+AMC
+DKNG
+SOFI
+RBLX
+MARA
+RIOT
+HOOD

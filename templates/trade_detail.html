@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Trade detail · loading…</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/trade_detail.css" />
+  <!--
+    Lightweight Charts is a purpose-built candlestick/series library from
+    TradingView (~40kb gzipped). We prefer a CDN here because this page
+    is a secondary surface: we don't want to vendor a dependency that
+    only the trade-detail view needs.
+  -->
+  <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body class="trade-detail-body">
+  <header class="td-header">
+    <a href="/" class="td-back">&larr; back to scanner</a>
+    <h1 id="tdTitle">Trade detail</h1>
+    <div class="td-subtitle muted" id="tdSubtitle">loading trade {{ trade_id }}…</div>
+    <div class="td-nav" id="tdNav">
+      <button id="tdPrevBtn" class="btn ghost small td-nav-btn" disabled
+              title="Previous trade in this run (newer · ←)">&larr; Prev</button>
+      <span id="tdNavPos" class="td-nav-pos muted small">—</span>
+      <button id="tdNextBtn" class="btn ghost small td-nav-btn" disabled
+              title="Next trade in this run (older · →)">Next &rarr;</button>
+    </div>
+  </header>
+
+  <main class="td-main">
+    <!-- Metadata panel (left side on desktop, top on mobile) -->
+    <aside class="td-meta">
+      <div class="td-badges">
+        <span id="tdSideBadge" class="td-side-badge">—</span>
+        <span id="tdExitBadge" class="td-exit-badge">—</span>
+      </div>
+
+      <div class="td-stats">
+        <div class="td-stat">
+          <div class="td-stat-label">Ticker</div>
+          <div class="td-stat-value"><b id="tdSymbol">—</b></div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Current price</div>
+          <div class="td-stat-value" id="tdCurrent">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Entry</div>
+          <div class="td-stat-value" id="tdEntry">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Stop</div>
+          <div class="td-stat-value td-stop" id="tdStop">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Target</div>
+          <div class="td-stat-value td-target" id="tdTarget">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Risk / Reward</div>
+          <div class="td-stat-value" id="tdRR">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Scan score</div>
+          <div class="td-stat-value" id="tdScore">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Profile</div>
+          <div class="td-stat-value" id="tdProfile">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">Return</div>
+          <div class="td-stat-value" id="tdReturn">—</div>
+        </div>
+      </div>
+
+      <hr class="td-hr" />
+
+      <div class="td-kvs">
+        <div><span class="muted">As-of</span> <b id="tdAsOf">—</b></div>
+        <div><span class="muted">Fire</span> <b id="tdFire">—</b></div>
+        <div><span class="muted">Exit</span> <b id="tdExit">—</b></div>
+        <div><span class="muted">Kind</span> <b id="tdKind">—</b></div>
+        <div><span class="muted">Holding bars</span> <b id="tdBars">—</b></div>
+        <div><span class="muted">Run</span> <b id="tdRun">—</b></div>
+      </div>
+
+      <hr class="td-hr" />
+
+      <details class="td-meta-extra">
+        <summary>Context (from scan)</summary>
+        <div class="td-kvs" id="tdContext"></div>
+      </details>
+    </aside>
+
+    <!-- Chart area -->
+    <section class="td-chart-wrap">
+      <div class="td-chart-head">
+        <div class="td-chart-title">
+          <span id="tdChartTitle">—</span>
+          <span id="tdChartMeta" class="muted small"></span>
+        </div>
+        <div class="td-chart-tabs">
+          <button class="btn ghost small td-tab td-tab-active" data-tf="5m">5m intraday</button>
+          <button class="btn ghost small td-tab" data-tf="daily">Daily</button>
+        </div>
+      </div>
+      <div id="tdChart" class="td-chart"></div>
+      <div class="td-legend">
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-entry"></span> Entry</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-stop"></span>  Stop</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-target"></span> Target</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-fire"></span>   Fire</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-exit"></span>   Exit</span>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    window.TRADE_ID = {{ trade_id | tojson }};
+  </script>
+  <script src="/static/trade_detail.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# Optional local earnings-date cache.
+# Format: SYMBOL,YYYY-MM-DD  (one per line, '#' comments allowed).
+# Populate manually or by any external source. If a symbol is missing here
+# AND IBKR fundamental data is unavailable, earnings status is reported
+# as "unknown" (soft-penalized rather than hard-rejected).
+#
+# Example:
+# AAPL,2026-05-01
+# NVDA,2026-05-20

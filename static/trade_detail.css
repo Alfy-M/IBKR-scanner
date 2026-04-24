@@ -1,0 +1,234 @@
+/* Trade-detail standalone page. Shares the dark aesthetic of the
+   scanner via /static/style.css but lays out a dedicated
+   metadata-left / chart-right grid. */
+
+.trade-detail-body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #0b0b0d;
+  color: #e4e4e4;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.td-header {
+  padding: 14px 24px;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  background: linear-gradient(180deg, rgba(100,180,255,0.05), rgba(0,0,0,0));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 14px 20px;
+}
+.td-header h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+.td-back {
+  color: #7ec3ff;
+  text-decoration: none;
+  font-size: 12px;
+  padding: 4px 10px;
+  border: 1px solid rgba(126,195,255,0.2);
+  border-radius: 4px;
+  transition: background 0.12s;
+}
+.td-back:hover { background: rgba(126,195,255,0.08); }
+.td-subtitle { font-size: 12px; }
+
+.td-nav {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.td-nav-btn {
+  padding: 4px 12px !important;
+  font-size: 12px !important;
+}
+.td-nav-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.td-nav-btn:not(:disabled):hover {
+  background: rgba(126,195,255,0.08);
+  border-color: rgba(126,195,255,0.3);
+}
+.td-nav-pos {
+  min-width: 60px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.4px;
+}
+
+.td-side-title {
+  font-size: 13px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.td-side-call { background: rgba(78,201,122,0.18); color: #7ddb9d; border: 1px solid rgba(78,201,122,0.35); }
+.td-side-put  { background: rgba(217,106,120,0.18); color: #f08b97; border: 1px solid rgba(217,106,120,0.35); }
+
+/* --- layout --- */
+.td-main {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: 320px 1fr;
+  gap: 20px;
+  padding: 18px 24px 24px;
+}
+@media (max-width: 900px) {
+  .td-main { grid-template-columns: 1fr; }
+}
+
+/* --- metadata panel --- */
+.td-meta {
+  padding: 14px 16px;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px;
+  background: rgba(255,255,255,0.015);
+  align-self: start;
+}
+.td-badges {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.td-side-badge, .td-exit-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  text-transform: uppercase;
+}
+.td-side-badge.td-side-call { background: rgba(78,201,122,0.15);  color: #7ddb9d; border-color: rgba(78,201,122,0.35); }
+.td-side-badge.td-side-put  { background: rgba(217,106,120,0.15); color: #f08b97; border-color: rgba(217,106,120,0.35); }
+.td-exit-badge.td-exit-win     { background: rgba(78,201,122,0.15); color: #7ddb9d; border-color: rgba(78,201,122,0.35); }
+.td-exit-badge.td-exit-loss    { background: rgba(217,106,120,0.15); color: #f08b97; border-color: rgba(217,106,120,0.35); }
+.td-exit-badge.td-exit-neutral { background: rgba(200,200,200,0.1); color: #bbb;    border-color: rgba(200,200,200,0.2); }
+
+.td-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.td-stat {
+  padding: 8px 10px;
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 6px;
+  background: rgba(255,255,255,0.02);
+}
+.td-stat-label {
+  font-size: 10px;
+  color: #888;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 3px;
+}
+.td-stat-value { font-size: 15px; line-height: 1.2; }
+.td-stat-value b { font-weight: 600; }
+.td-stat-value.td-stop   b { color: #f08b97; }
+.td-stat-value.td-target b { color: #7ddb9d; }
+
+.td-hr {
+  border: none;
+  border-top: 1px dashed rgba(255,255,255,0.08);
+  margin: 14px 0;
+}
+
+.td-kvs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.td-kvs b { font-weight: 600; }
+
+.td-meta-extra > summary {
+  font-size: 11px;
+  color: #888;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 2px 0;
+}
+.td-meta-extra[open] > summary { margin-bottom: 8px; color: #bbb; }
+.td-meta-extra .td-kvs { font-size: 11.5px; }
+
+/* --- chart area --- */
+.td-chart-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 520px;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px;
+  background: #0f0f12;
+  overflow: hidden;
+}
+.td-chart-head {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.td-chart-title { font-size: 13px; font-weight: 600; letter-spacing: 0.3px; }
+.td-chart-title #tdChartMeta { margin-left: 8px; font-weight: 400; }
+.td-chart-tabs { display: flex; gap: 4px; }
+.td-tab {
+  padding: 3px 10px !important;
+  font-size: 11px !important;
+}
+.td-tab-active {
+  background: rgba(100,180,255,0.15) !important;
+  color: #7ec3ff !important;
+  border-color: rgba(100,180,255,0.35) !important;
+}
+
+.td-chart {
+  flex: 1 1 auto;
+  min-height: 480px;
+  width: 100%;
+}
+
+.td-legend {
+  padding: 8px 14px;
+  border-top: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 11px;
+  color: #bbb;
+}
+.td-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.td-leg-sw {
+  display: inline-block;
+  width: 14px;
+  height: 2px;
+  border-radius: 1px;
+}
+.td-leg-entry  { background: #8ab4ff; }
+.td-leg-stop   { background: #d96a78; height: 0; border-top: 2px dashed #d96a78; }
+.td-leg-target { background: #4ec97a; height: 0; border-top: 2px dashed #4ec97a; }
+.td-leg-fire   { background: #8ab4ff; height: 8px; width: 8px; border-radius: 50%; }
+.td-leg-exit   { background: #4ec97a; height: 8px; width: 8px; border-radius: 50%; }
+
+.td-win  { color: #4ec97a; }
+.td-loss { color: #d96a78; }
+
+/* muted utility (mirrors scanner shell) */
+.muted { color: #888; }
+.small { font-size: 11px; }
