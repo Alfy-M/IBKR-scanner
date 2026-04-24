@@ -230,6 +230,11 @@
         <label>Forward days</label>
         <input id="btFwdDays" type="number" step="1" value="30" />
       </div>
+      <label class="control small bt-inline-check"
+             title="Replay: ignore stop-loss touches on 5m bars after fire. Exit on take-profit target, calendar timestop, or end of cached 5m data. Stop level is still saved on each trade for reference.">
+        <input id="btReplayTpOnly" type="checkbox" />
+        <span>TP-only replay</span>
+      </label>
       <button id="btReplayBtn" class="btn" disabled title="Select a run first">Run intraday replay</button>
     </div>
 

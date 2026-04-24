@@ -17,6 +17,8 @@ For every ``backtest_candidates`` row produced by
    ``bar.low <= stop`` (mirrored for a PUT). When both trigger in the
    same bar we pessimistically take the stop — reality depends on tick
    sequence, and a conservative assumption avoids inflating win-rate.
+   Optional ``take_profit_only`` mode skips stop exits (target /
+   timestop / end-of-data only); see :func:`run_replay`.
 6. 30-calendar-day time-stop: if neither side hits, exit at the last
    bar's close.
 7. Persists a row in ``backtest_trades`` with ``pct_return`` on the
@@ -32,6 +34,7 @@ CLI
 
     python -m backtest.bt_replay --run-id 1
     python -m backtest.bt_replay --run-id 1 --forward-days 30
+    python -m backtest.bt_replay --run-id 1 --take-profit-only
 
 Usable programmatically via :func:`run_replay`.
 """
@@ -163,6 +166,8 @@ def _simulate_exit(
     target: float,
     stop: float,
     timestop_ts: pd.Timestamp,
+    *,
+    take_profit_only: bool = False,
 ) -> Optional[ExitOutcome]:
     """Walk ``bars_after`` forward until target/stop/timestop hit.
 
@@ -170,6 +175,11 @@ def _simulate_exit(
     inside the same 5m bar, we take the stop. Reality depends on tick
     sequence; this is the conservative choice and keeps the backtest
     from over-counting wins.
+
+    When ``take_profit_only`` is True, stop touches are ignored for exit
+    purposes (only target, calendar timestop, or end-of-data can close).
+    ``stop`` is still stored on the trade row for reference. Same-bar
+    target+stop becomes a target exit.
     """
     if bars_after.empty:
         return None
@@ -214,8 +224,11 @@ def _simulate_exit(
             hit_target = low <= target
             hit_stop = high >= stop
 
+        if take_profit_only:
+            hit_stop = False
+
         if hit_target and hit_stop:
-            # Pessimistic: stop wins.
+            # Pessimistic: stop wins (only when not take_profit_only).
             exit_px = stop
             reason = "stop"
         elif hit_target:
@@ -290,6 +303,7 @@ def run_replay(
     cache: Optional[ScannerCache] = None,
     cfg: Optional[ScannerConfig] = None,
     forward_days: int = 30,
+    take_profit_only: bool = False,
     progress_cb: ProgressCb = None,
 ) -> Dict[str, Any]:
     """Replay all candidates for ``run_id`` and persist ``backtest_trades``.
@@ -332,8 +346,10 @@ def run_replay(
             pass
         return {"run_id": run_id, "candidates": 0, "trades": 0, "no_5m": 0}
 
-    log.info("bt_replay: run=%s candidates=%d forward_days=%d",
-             run_id, total, forward_days)
+    log.info(
+        "bt_replay: run=%s candidates=%d forward_days=%d take_profit_only=%s",
+        run_id, total, forward_days, take_profit_only,
+    )
 
     n_fired = 0
     n_target = 0
@@ -344,7 +360,7 @@ def run_replay(
 
     try:
         return _replay_loop(
-            run_id, cache, cfg, forward_days,
+            run_id, cache, cfg, forward_days, take_profit_only,
             candidates, total, trades_rows,
             n_fired, n_target, n_stop, n_timestop, n_no5m,
             progress_cb,
@@ -364,6 +380,7 @@ def _replay_loop(
     cache: ScannerCache,
     cfg: ScannerConfig,
     forward_days: int,
+    take_profit_only: bool,
     candidates: List[Dict[str, Any]],
     total: int,
     trades_rows: List[Dict[str, Any]],
@@ -459,6 +476,7 @@ def _replay_loop(
             target=target,
             stop=stop,
             timestop_ts=timestop_ts,
+            take_profit_only=take_profit_only,
         )
         if outcome is None:
             # No post-fire bars at all. Treat as instant timestop at
@@ -500,6 +518,7 @@ def _replay_loop(
                 "sector_etf": state.sector_etf,
                 "sector_rank": state.sector_rank,
                 "sector_total": state.sector_total,
+                "replay_take_profit_only": bool(take_profit_only),
             },
         })
 
@@ -522,6 +541,7 @@ def _replay_loop(
         "stop": n_stop,
         "timestop": n_timestop,
         "no_5m": n_no5m,
+        "take_profit_only": bool(take_profit_only),
         "by_profile": by_profile,
     }
     log.info("bt_replay done: %s", summary)
@@ -546,6 +566,7 @@ def _replay_loop(
             notes=(
                 f"candidates={total} fired={n_fired} "
                 f"trades={inserted} target={n_target} stop={n_stop} timestop={n_timestop}"
+                + (" tp_only=1" if take_profit_only else "")
             ),
             finished=True,
         )
@@ -661,6 +682,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--forward-days", type=int, default=30)
+    p.add_argument(
+        "--take-profit-only",
+        action="store_true",
+        help="Replay exits: ignore stop-loss touches; exit on target, timestop, or end of 5m data only.",
+    )
     args = p.parse_args(argv)
 
     def _cb(done: int, total: int, label: str) -> None:
@@ -670,6 +696,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary = run_replay(
         run_id=args.run_id,
         forward_days=args.forward_days,
+        take_profit_only=bool(args.take_profit_only),
         progress_cb=_cb,
     )
     print(summary)

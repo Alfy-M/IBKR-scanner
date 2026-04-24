@@ -2379,7 +2379,11 @@ $("#btReplayBtn")?.addEventListener("click", async () => {
     return;
   }
   const fwd = Number($("#btFwdDays").value) || 30;
-  if (!confirm(`Run intraday replay over run #${rid} (forward ${fwd} days)?\n\n` +
+  const tpOnly = Boolean($("#btReplayTpOnly")?.checked);
+  const tpNote = tpOnly
+    ? "\n\nTP-only mode: stop-loss will NOT exit trades (target / timestop / end-of-data only)."
+    : "";
+  if (!confirm(`Run intraday replay over run #${rid} (forward ${fwd} days)?${tpNote}\n\n` +
                `Make sure 5m bars are cached first via:\n` +
                `python -m backtest.bt_fetch_5m --run-id ${rid} --forward-days ${fwd}`)) {
     return;
@@ -2388,7 +2392,7 @@ $("#btReplayBtn")?.addEventListener("click", async () => {
     const r = await fetch(`/api/backtest/runs/${rid}/replay`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ forward_days: fwd }),
+      body: JSON.stringify({ forward_days: fwd, take_profit_only: tpOnly }),
     });
     const j = await r.json();
     if (!r.ok) {

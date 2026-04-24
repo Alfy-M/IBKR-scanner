@@ -1122,6 +1122,10 @@ async def api_backtest_candidates(
 # --------------------------------------------------------------------- #
 class BacktestReplayRequest(BaseModel):
     forward_days: Optional[int] = 30
+    take_profit_only: Optional[bool] = Field(
+        default=False,
+        description="If true, replay ignores stop-loss touches; exits on target, timestop, or end of 5m data only.",
+    )
 
 
 @app.post("/api/backtest/runs/{run_id}/replay")
@@ -1163,6 +1167,7 @@ async def api_backtest_replay(run_id: int, req: BacktestReplayRequest) -> JSONRe
                 cache=CACHE,
                 cfg=CONFIG,
                 forward_days=int(req.forward_days or 30),
+                take_profit_only=bool(req.take_profit_only),
                 progress_cb=_progress,
             )
             state["status"] = "replay_done"
