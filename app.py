@@ -9,13 +9,15 @@ Open http://127.0.0.1:8000 in your browser.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date as Date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -42,6 +44,8 @@ from telegram_client import TelegramClient
 from triggers import TriggerEngine
 from scheduler import ScannerScheduler, SCAN_LOCK
 from latest_store import set_latest, get_latest
+from ibkr_client import IBKRClient
+from scalper import PaperTrader, ScalperEngine, ScalperStore, SpyFeed
 
 # One shared cache instance for the whole app.
 CACHE: Optional[ScannerCache] = ScannerCache(CONFIG.cache_db_path) if CONFIG.cache_enabled else None
@@ -58,6 +62,67 @@ ENGINE: Optional[TriggerEngine] = (
 SCHEDULER: Optional[ScannerScheduler] = (
     ScannerScheduler(CONFIG, CACHE) if CONFIG.scheduler_enabled else None
 )
+
+# SPY scalper streaming feed. Lazily constructed in lifespan because it
+# needs its own IBKR client (different clientId) wired up with a live
+# connection before any subscriptions can be opened.
+SCALPER_FEED: Optional[SpyFeed] = None
+SCALPER_CLIENT: Optional[IBKRClient] = None
+SCALPER_ENGINE: Optional[ScalperEngine] = None
+SCALPER_TRADER: Optional[PaperTrader] = None
+SCALPER_STORE: Optional[ScalperStore] = (
+    ScalperStore(CONFIG.cache_db_path)
+    if CONFIG.scalper_enabled and getattr(CONFIG, "scalper_persistence_enabled", True)
+    else None
+)
+
+SCALPER_STRATEGY_FLAGS = {
+    "impulse_pullback": {
+        "label": "Impulse pullback",
+        "config_attr": "scalper_impulse_pullback_enabled",
+        "env": "SCALPER_IMPULSE_PULLBACK_ENABLED",
+    },
+    "big_candle": {
+        "label": "Big candle",
+        "config_attr": "scalper_big_candle_enabled",
+        "env": "SCALPER_BIG_CANDLE_ENABLED",
+    },
+    "breakout_retest": {
+        "label": "Breakout retest",
+        "config_attr": "scalper_breakout_retest_enabled",
+        "env": "SCALPER_BREAKOUT_RETEST_ENABLED",
+    },
+    "vwap_reclaim": {
+        "label": "VWAP reclaim",
+        "config_attr": "scalper_vwap_reclaim_enabled",
+        "env": "SCALPER_VWAP_RECLAIM_ENABLED",
+    },
+    "vwap_gain": {
+        "label": "VWAP gain",
+        "config_attr": "scalper_vwap_gain_enabled",
+        "env": "SCALPER_VWAP_GAIN_ENABLED",
+    },
+    "vwap_loss": {
+        "label": "VWAP loss",
+        "config_attr": "scalper_vwap_loss_enabled",
+        "env": "SCALPER_VWAP_LOSS_ENABLED",
+    },
+    "vwap_band_reversal": {
+        "label": "VWAP 1m bands",
+        "config_attr": "scalper_vwap_band_reversal_enabled",
+        "env": "SCALPER_VWAP_BAND_REVERSAL_ENABLED",
+    },
+    "vwap_trend_continuation": {
+        "label": "VWAP/EMA trend",
+        "config_attr": "scalper_vwap_trend_continuation_enabled",
+        "env": "SCALPER_VWAP_TREND_CONTINUATION_ENABLED",
+    },
+    "vwap_trend_start": {
+        "label": "VWAP/EMA start",
+        "config_attr": "scalper_vwap_trend_start_enabled",
+        "env": "SCALPER_VWAP_TREND_START_ENABLED",
+    },
+}
 
 log = logging.getLogger("scanner.ui")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -76,9 +141,81 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await SCHEDULER.start()
         except Exception as e:  # noqa: BLE001
             log.warning("Failed to auto-start scheduler: %s", e)
+    if CONFIG.scalper_enabled and CONFIG.scalper_autostart:
+        global SCALPER_CLIENT, SCALPER_FEED, SCALPER_ENGINE, SCALPER_TRADER
+        try:
+            SCALPER_CLIENT = IBKRClient(
+                CONFIG.ib_host,
+                CONFIG.ib_port,
+                CONFIG.scalper_client_id,
+                CONFIG.market_data_type,
+            )
+            await SCALPER_CLIENT.connect()
+            native_1m_rth = CONFIG.scalper_native_1m_use_rth
+            if CONFIG.scalper_native_1m_bars_enabled and getattr(
+                CONFIG, "scalper_chart_extended_hours", True
+            ):
+                native_1m_rth = False
+            SCALPER_FEED = SpyFeed(
+                SCALPER_CLIENT,
+                symbol=CONFIG.scalper_symbol,
+                buf_5s=CONFIG.scalper_buf_5s,
+                buf_1m=CONFIG.scalper_buf_1m,
+                buf_5m=CONFIG.scalper_buf_5m,
+                store=SCALPER_STORE,
+                native_1m_bars_enabled=CONFIG.scalper_native_1m_bars_enabled,
+                native_1m_duration=CONFIG.scalper_native_1m_duration,
+                native_1m_use_rth=native_1m_rth,
+            )
+            # ET trading-date for the warmup window. Feed warmup must
+            # happen BEFORE feed.start() so the chart endpoint sees
+            # today's history immediately on first poll.
+            session_date = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+            if SCALPER_STORE is not None:
+                SCALPER_FEED.warmup_from_store(session_date=session_date)
+            await SCALPER_FEED.start()
+            SCALPER_TRADER = PaperTrader(
+                SCALPER_CLIENT, SCALPER_FEED, CONFIG,
+                telegram=TELEGRAM, store=SCALPER_STORE,
+            )
+            await SCALPER_TRADER.start()
+            if SCALPER_STORE is not None:
+                await SCALPER_TRADER.warmup_from_store(session_date=session_date)
+            SCALPER_ENGINE = ScalperEngine(
+                SCALPER_CLIENT, SCALPER_FEED, CONFIG,
+                telegram=TELEGRAM, trader=SCALPER_TRADER, store=SCALPER_STORE,
+            )
+            await SCALPER_ENGINE.start()
+            if SCALPER_STORE is not None:
+                SCALPER_ENGINE.warmup_from_store(session_date=session_date)
+                # Replay 5m bars through the bias EMA so the engine's
+                # macro filter doesn't restart from scratch mid-session.
+                SCALPER_FEED.replay_warmup()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Failed to auto-start SPY scalper: %s", e)
     try:
         yield
     finally:
+        if SCALPER_ENGINE is not None:
+            try:
+                await SCALPER_ENGINE.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if SCALPER_TRADER is not None:
+            try:
+                await SCALPER_TRADER.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if SCALPER_FEED is not None:
+            try:
+                await SCALPER_FEED.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if SCALPER_CLIENT is not None:
+            try:
+                await SCALPER_CLIENT.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
         if SCHEDULER is not None:
             try:
                 await SCHEDULER.stop()
@@ -163,6 +300,35 @@ class StartScanRequest(BaseModel):
     top_n: Optional[int] = None
 
 
+class ScalperStrategyToggleRequest(BaseModel):
+    strategy: str
+    enabled: bool
+    persist: bool = True
+
+
+class ScalperManualOrderRequest(BaseModel):
+    action: str
+    side: str = "C"
+    quantity: int = Field(default=1, ge=1)
+    trail_sl: bool = False
+    order_type: str = "MARKET"
+    entry_underlying_price: Optional[float] = None
+    underlying_stop: Optional[float] = None
+    underlying_target1: Optional[float] = None
+    order_id: Optional[str] = None
+    # Optional SPY points entry→SL and entry→TP (same half-width each side).
+    # Omit to use CONFIG.scalper_manual_default_level_points.
+    level_points: Optional[float] = None
+
+
+class ScalperPositionLevelsRequest(BaseModel):
+    position_id: str
+    leg_id: Optional[str] = None
+    underlying_stop: Optional[float] = None
+    underlying_target1: Optional[float] = None
+    manual_trail_swings: Optional[bool] = None
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -216,6 +382,203 @@ def _clean(v: Any) -> Any:
     except ImportError:
         pass
     return v
+
+
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _scalper_client_connected() -> bool:
+    try:
+        return bool(SCALPER_CLIENT and SCALPER_CLIENT.ib.isConnected())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _scalper_manual_safety_status() -> Dict[str, Any]:
+    """Deadman status for manual chart orders.
+
+    Manual exits are app-managed, so a fresh SPY 5s feed and an active
+    trader monitor are required before opening a new manual position.
+    SELL requests stay allowed so the user can flatten even when blocked.
+    """
+    now = datetime.now(ZoneInfo("America/New_York"))
+    max_feed_age = max(
+        float(getattr(CONFIG, "scalper_manual_max_spy_feed_age_seconds", 10.0)),
+        1.0,
+    )
+    reasons: List[str] = []
+    feed_state = SCALPER_FEED.state_summary() if SCALPER_FEED is not None else {}
+    trader_state = SCALPER_TRADER.state_summary() if SCALPER_TRADER is not None else {}
+
+    connected = _scalper_client_connected()
+    if (
+        getattr(CONFIG, "scalper_manual_block_if_ibkr_disconnected", True)
+        and not connected
+    ):
+        reasons.append("IBKR disconnected")
+
+    feed_running = bool(feed_state.get("running"))
+    last_5s_ts_raw = feed_state.get("last_5s_ts")
+    last_5s_dt = _parse_iso_datetime(last_5s_ts_raw)
+    last_5s_age_s: Optional[float] = None
+    if last_5s_dt is not None:
+        if last_5s_dt.tzinfo is None:
+            last_5s_dt = last_5s_dt.replace(tzinfo=now.tzinfo)
+        else:
+            last_5s_dt = last_5s_dt.astimezone(now.tzinfo)
+        last_5s_age_s = max(0.0, (now - last_5s_dt).total_seconds())
+
+    feed_fresh = (
+        feed_running
+        and last_5s_age_s is not None
+        and last_5s_age_s <= max_feed_age
+    )
+    if getattr(CONFIG, "scalper_manual_block_if_spy_feed_stale", True):
+        if not feed_running:
+            reasons.append("SPY feed stopped")
+        elif last_5s_age_s is None:
+            reasons.append("SPY feed has no 5s bars")
+        elif last_5s_age_s > max_feed_age:
+            reasons.append(
+                f"SPY feed stale ({last_5s_age_s:.1f}s > {max_feed_age:.1f}s)"
+            )
+
+    monitor = trader_state.get("position_monitor") or {}
+    monitor_active = bool(monitor.get("active"))
+    if not monitor_active:
+        reasons.append("position monitor inactive")
+
+    option_quotes = trader_state.get("option_quotes") or {}
+    quote_fresh = option_quotes.get("fresh")
+    if quote_fresh is None:
+        quote_state = "n/a"
+    else:
+        quote_state = "fresh" if quote_fresh else "stale"
+
+    armed = len(reasons) == 0
+    return {
+        "armed": armed,
+        "state": "ARMED" if armed else "BLOCKED",
+        "reasons": reasons,
+        "reason": "; ".join(reasons) if reasons else None,
+        "ibkr": {
+            "connected": connected,
+            "block_if_disconnected": bool(
+                getattr(CONFIG, "scalper_manual_block_if_ibkr_disconnected", True)
+            ),
+        },
+        "spy_feed": {
+            "running": feed_running,
+            "fresh": feed_fresh,
+            "last_5s_ts": last_5s_ts_raw,
+            "last_5s_age_s": last_5s_age_s,
+            "max_age_s": max_feed_age,
+            "block_if_stale": bool(
+                getattr(CONFIG, "scalper_manual_block_if_spy_feed_stale", True)
+            ),
+        },
+        "position_monitor": monitor,
+        "option_quotes": {
+            **option_quotes,
+            "state": quote_state,
+        },
+        "last_order_ack_ts": trader_state.get("last_order_ack_ts"),
+        "last_order_ack_age_s": trader_state.get("last_order_ack_age_s"),
+        "flatten_on_engine_error": bool(
+            getattr(CONFIG, "scalper_manual_flatten_on_engine_error", False)
+        ),
+    }
+
+
+async def _maybe_flatten_manual_positions_for_safety(safety: Dict[str, Any]) -> None:
+    if safety.get("armed"):
+        return
+    if not getattr(CONFIG, "scalper_manual_flatten_on_engine_error", False):
+        return
+    if SCALPER_TRADER is None:
+        return
+    try:
+        safety["flatten_attempt"] = await SCALPER_TRADER.flatten_manual_positions(
+            reason=f"manual deadman: {safety.get('reason') or 'blocked'}"
+        )
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).exception("manual deadman flatten failed")
+        safety["flatten_attempt"] = {"ok": False, "error": str(e)}
+
+
+def _scalper_strategy_config() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, meta in SCALPER_STRATEGY_FLAGS.items():
+        out[key] = {
+            "label": meta["label"],
+            "enabled": bool(getattr(CONFIG, meta["config_attr"])),
+            "env": meta["env"],
+        }
+    return out
+
+
+def _persist_env_bool(name: str, enabled: bool) -> None:
+    env_path = BASE_DIR / ".env"
+    value = "true" if enabled else "false"
+    lines: List[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    target = f"{name}="
+    replaced = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith(target):
+            indent = line[: len(line) - len(stripped)]
+            lines[i] = f"{indent}{name}={value}"
+            replaced = True
+            break
+    if not replaced:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"{name}={value}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _apply_scalper_strategy_toggle(
+    strategy: str,
+    enabled: bool,
+    *,
+    persist: bool,
+) -> Dict[str, Any]:
+    key = strategy.strip().lower()
+    meta = SCALPER_STRATEGY_FLAGS.get(key)
+    if meta is None:
+        allowed = ", ".join(SCALPER_STRATEGY_FLAGS)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown scalper strategy '{strategy}'. Allowed: {allowed}",
+        )
+
+    enabled = bool(enabled)
+    setattr(CONFIG, meta["config_attr"], enabled)
+    if SCALPER_ENGINE is not None:
+        SCALPER_ENGINE.set_strategy_enabled(key, enabled)
+    if persist:
+        _persist_env_bool(meta["env"], enabled)
+
+    return {
+        "ok": True,
+        "strategy": key,
+        "enabled": enabled,
+        "persisted": bool(persist),
+        "strategies": _scalper_strategy_config(),
+    }
 
 
 def _row_to_dict(row: ScanRow, cfg: ScannerConfig) -> Dict[str, Any]:
@@ -645,6 +1008,526 @@ async def api_diagnostic_option(
     return JSONResponse(result)
 
 
+@app.get("/api/scalper/state")
+async def api_scalper_state() -> JSONResponse:
+    """Live snapshot of the SPY scalper feed: VWAP, last 5s close,
+    buffer sizes. Returns ``{"enabled": false}`` when the scalper is
+    disabled in config so the UI can render a clean off-state.
+    """
+    if not CONFIG.scalper_enabled:
+        return JSONResponse({
+            "enabled": False,
+            "strategy_toggles": _scalper_strategy_config(),
+        })
+    if SCALPER_FEED is None:
+        manual_safety = _scalper_manual_safety_status()
+        await _maybe_flatten_manual_positions_for_safety(manual_safety)
+        return JSONResponse({
+            "enabled": True,
+            "running": False,
+            "reason": "feed not constructed (autostart disabled or boot failed)",
+            "strategy_toggles": _scalper_strategy_config(),
+            "manual_safety": manual_safety,
+        })
+    payload = {
+        "enabled": True,
+        **SCALPER_FEED.state_summary(),
+        "strategy_toggles": _scalper_strategy_config(),
+    }
+    if SCALPER_ENGINE is not None:
+        payload["engine"] = SCALPER_ENGINE.state_summary()
+    if SCALPER_TRADER is not None:
+        payload["trader"] = SCALPER_TRADER.state_summary()
+    manual_safety = _scalper_manual_safety_status()
+    await _maybe_flatten_manual_positions_for_safety(manual_safety)
+    payload["manual_safety"] = manual_safety
+    return JSONResponse(payload)
+
+
+@app.post("/api/scalper/strategy")
+async def api_scalper_strategy_toggle(req: ScalperStrategyToggleRequest) -> JSONResponse:
+    """Enable/disable one scalper strategy live and persist the flag to .env."""
+    result = _apply_scalper_strategy_toggle(
+        req.strategy,
+        req.enabled,
+        persist=req.persist,
+    )
+    return JSONResponse(result)
+
+
+@app.post("/api/scalper/position-levels")
+async def api_scalper_position_levels(req: ScalperPositionLevelsRequest) -> JSONResponse:
+    """Update SPY underlying stop / TP (target1) for an open scalper position — used by the 1m chart."""
+    if not CONFIG.scalper_enabled or not CONFIG.scalper_trade_enabled:
+        return JSONResponse({"ok": False, "error": "scalper trading disabled"})
+    if SCALPER_TRADER is None:
+        return JSONResponse({"ok": False, "error": "scalper trader unavailable"})
+    if (
+        req.underlying_stop is None
+        and req.underlying_target1 is None
+        and req.manual_trail_swings is None
+    ):
+        return JSONResponse({"ok": False, "error": "provide underlying_stop, underlying_target1, and/or manual_trail_swings"})
+    result = SCALPER_TRADER.update_position_underlying_levels(
+        req.position_id,
+        leg_id=req.leg_id,
+        underlying_stop=req.underlying_stop,
+        underlying_target1=req.underlying_target1,
+        manual_trail_swings=req.manual_trail_swings,
+    )
+    return JSONResponse(_clean(result))
+
+
+@app.post("/api/scalper/manual-order")
+async def api_scalper_manual_order(req: ScalperManualOrderRequest) -> JSONResponse:
+    """Manual chart controls for opening/closing tracked scalper positions."""
+    action = str(req.action or "").strip().upper()
+    side = str(req.side or "C").strip().upper()
+    order_type = str(req.order_type or "MARKET").strip().upper()
+    qty = max(int(req.quantity), 1)
+
+    if action == "CANCEL_LIMIT":
+        if SCALPER_ENGINE is None:
+            return JSONResponse({"ok": False, "error": "scalper engine unavailable"})
+        return JSONResponse(_clean(SCALPER_ENGINE.cancel_manual_limits(req.order_id)))
+
+    if not CONFIG.scalper_enabled:
+        return JSONResponse({"ok": False, "error": "scalper disabled"})
+    if not CONFIG.scalper_trade_enabled:
+        return JSONResponse({"ok": False, "error": "scalper trading disabled"})
+
+    if action == "BUY":
+        if SCALPER_ENGINE is None:
+            return JSONResponse({"ok": False, "error": "scalper engine unavailable"})
+        manual_safety = _scalper_manual_safety_status()
+        if not manual_safety.get("armed"):
+            await _maybe_flatten_manual_positions_for_safety(manual_safety)
+            reason = manual_safety.get("reason") or "manual trading blocked"
+            return JSONResponse(_clean({
+                "ok": False,
+                "error": f"Manual Trading BLOCKED: {reason}",
+                "manual_safety": manual_safety,
+            }))
+        if order_type == "LIMIT" or req.entry_underlying_price is not None:
+            if (
+                req.entry_underlying_price is None
+                or req.underlying_stop is None
+                or req.underlying_target1 is None
+            ):
+                return JSONResponse({
+                    "ok": False,
+                    "error": "limit order requires entry_underlying_price, underlying_stop, and underlying_target1",
+                })
+            result = await SCALPER_ENGINE.manual_limit_buy(
+                right=side,
+                quantity=qty,
+                trail_sl=bool(req.trail_sl),
+                entry_underlying_price=req.entry_underlying_price,
+                underlying_stop=req.underlying_stop,
+                underlying_target1=req.underlying_target1,
+            )
+        else:
+            result = await SCALPER_ENGINE.manual_buy(
+                right=side,
+                quantity=qty,
+                trail_sl=bool(req.trail_sl),
+                level_points=req.level_points,
+            )
+        return JSONResponse(_clean(result))
+
+    if action == "SELL":
+        if SCALPER_TRADER is None:
+            return JSONResponse({"ok": False, "error": "scalper trader unavailable"})
+        # Forward the leg the user picked from the dropdown so a SELL
+        # with side=P targets the put leg and side=C targets the call
+        # leg. Without this filter the trader closes the most-recent
+        # position regardless of its right (LIFO over open_positions),
+        # which would surprise the user when both legs are open.
+        result = await SCALPER_TRADER.manual_close(quantity=qty, right=side)
+        return JSONResponse(_clean(result))
+
+    return JSONResponse({"ok": False, "error": "action must be BUY, SELL, or CANCEL_LIMIT"})
+
+
+@app.get("/api/scalper/chart")
+async def api_scalper_chart() -> JSONResponse:
+    """Live 1-minute SPY scalper chart data with raw strategy fires."""
+    if not CONFIG.scalper_enabled:
+        return JSONResponse({"enabled": False, "bars_1m": [], "signals": []})
+    if SCALPER_ENGINE is not None:
+        return JSONResponse(_clean(SCALPER_ENGINE.chart_snapshot()))
+    bars = []
+    if SCALPER_FEED is not None:
+        bars = [
+            {
+                "ts": b.ts.isoformat(),
+                "open": b.open,
+                "high": b.high,
+                "low": b.low,
+                "close": b.close,
+                "volume": b.volume,
+                "complete": True,
+            }
+            for b in SCALPER_FEED.bars_1m
+        ]
+        current = SCALPER_FEED.current_1m_bar()
+        if current is not None:
+            current_payload = {
+                "ts": current.ts.isoformat(),
+                "open": current.open,
+                "high": current.high,
+                "low": current.low,
+                "close": current.close,
+                "volume": current.volume,
+                "complete": False,
+            }
+            if not bars or current.ts.isoformat() > bars[-1]["ts"]:
+                bars.append(current_payload)
+            elif bars and current.ts.isoformat() == bars[-1]["ts"]:
+                bars[-1] = current_payload
+    return JSONResponse({
+        "enabled": True,
+        "symbol": CONFIG.scalper_symbol,
+        "timeframe": "1m",
+        "bars_1m": bars,
+        "latest_is_forming": bool(bars and bars[-1].get("complete") is False),
+        "signals": [],
+        "strategy_state": {},
+    })
+
+
+@app.get("/api/scalper/positions")
+async def api_scalper_positions() -> JSONResponse:
+    """Open + recently closed scalper positions with P&L. Empty when
+    paper trading is disabled."""
+    if SCALPER_TRADER is None:
+        return JSONResponse({
+            "enabled": CONFIG.scalper_enabled and CONFIG.scalper_trade_enabled,
+            "open": [], "closed": [],
+        })
+    return JSONResponse({
+        "enabled": True,
+        **SCALPER_TRADER.positions_snapshot(),
+    })
+
+
+def _scalper_calendar_day_key(payload: Dict[str, Any]) -> Optional[str]:
+    """Group closed trades by calendar day (``YYYY-MM-DD``). Prefer close_ts."""
+    ct = payload.get("close_ts")
+    if isinstance(ct, str) and len(ct) >= 10:
+        return ct[:10]
+    et = payload.get("entry_ts")
+    if isinstance(et, str) and len(et) >= 10:
+        return et[:10]
+    return None
+
+
+def _scalper_trade_brief(payload: Dict[str, Any]) -> Dict[str, Any]:
+    c = payload.get("contract") or {}
+    strike = c.get("strike")
+    right = (c.get("right") or "").strip()
+    exp = (c.get("expiry") or "").strip()
+    lab_parts = [str(x) for x in (exp, strike, right) if x not in (None, "")]
+    lab = " ".join(lab_parts) if lab_parts else str(payload.get("id"))
+    return {
+        "id": payload.get("id"),
+        "strategy": payload.get("strategy"),
+        "direction": payload.get("direction"),
+        "manual": bool(payload.get("manual")),
+        "realized_pnl_usd": float(payload.get("realized_pnl_usd") or 0.0),
+        "close_reason": payload.get("close_reason"),
+        "entry_ts": payload.get("entry_ts"),
+        "close_ts": payload.get("close_ts"),
+        "contract_label": lab,
+        "qty_initial": payload.get("qty_initial"),
+    }
+
+
+@app.get("/api/scalper/trades/calendar")
+async def api_scalper_trades_calendar(
+    year: int,
+    month: int,
+    limit: int = 8000,
+) -> JSONResponse:
+    """Closed scalper trades aggregated by day for a calendar month."""
+    if SCALPER_STORE is None:
+        return JSONResponse(_clean({
+            "ok": True,
+            "year": year,
+            "month": month,
+            "days": {},
+            "persisted": False,
+        }))
+    if month < 1 or month > 12:
+        raise HTTPException(status_code=400, detail="month must be 1–12")
+    lim = max(1, min(limit, 20000))
+    rows = SCALPER_STORE.load_positions(status="closed", limit=lim)
+    prefix = f"{year:04d}-{month:02d}"
+    days: Dict[str, Dict[str, float]] = {}
+    for raw in rows:
+        day = _scalper_calendar_day_key(raw)
+        if day is None or not day.startswith(prefix):
+            continue
+        b = days.setdefault(day, {"pnl": 0.0, "trades": 0})
+        b["pnl"] += float(raw.get("realized_pnl_usd") or 0.0)
+        b["trades"] += 1
+    return JSONResponse(_clean({
+        "ok": True,
+        "year": year,
+        "month": month,
+        "days": days,
+        "persisted": True,
+    }))
+
+
+@app.get("/api/scalper/trades/day")
+async def api_scalper_trades_day(date: str, limit: int = 12000) -> JSONResponse:
+    """All closed trades whose calendar day matches ``date`` (``YYYY-MM-DD``)."""
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+    if SCALPER_STORE is None:
+        return JSONResponse(_clean({"ok": True, "date": date, "trades": []}))
+    lim = max(1, min(limit, 20000))
+    rows = SCALPER_STORE.load_positions(status="closed", limit=lim)
+    trades = []
+    for raw in rows:
+        if _scalper_calendar_day_key(raw) != date:
+            continue
+        trades.append(_scalper_trade_brief(raw))
+
+    def _sort_key(t: Dict[str, Any]) -> str:
+        return str(t.get("close_ts") or t.get("entry_ts") or "")
+
+    trades.sort(key=_sort_key, reverse=True)
+    return JSONResponse(_clean({"ok": True, "date": date, "trades": trades}))
+
+
+@app.get("/trading-calendar", response_class=HTMLResponse)
+async def trading_calendar_page(request: Request) -> HTMLResponse:
+    """Monthly scalper P&L calendar (persisted closed trades)."""
+    tc_css = BASE_DIR / "static" / "trading_calendar.css"
+    tc_js = BASE_DIR / "static" / "trading_calendar.js"
+
+    def _mtime_quick(p: Path) -> str:
+        try:
+            return str(int(p.stat().st_mtime))
+        except OSError:
+            return "1"
+
+    return templates.TemplateResponse(
+        "trading_calendar.html",
+        {
+            "request": request,
+            "css_ver": _mtime_quick(tc_css),
+            "js_ver": _mtime_quick(tc_js),
+        },
+    )
+
+
+@app.get("/api/scalper/trade/{position_id}")
+async def api_scalper_trade(position_id: str) -> JSONResponse:
+    """Single persisted scalper position (open or closed) by id."""
+    if SCALPER_STORE is None:
+        raise HTTPException(status_code=404, detail="scalper persistence disabled")
+    pid = str(position_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="position_id required")
+    raw = SCALPER_STORE.load_position_payload(pid)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="trade not found")
+    return JSONResponse(_clean({"ok": True, "position": raw}))
+
+
+@app.get("/scalper/trade/{position_id}", response_class=HTMLResponse)
+async def scalper_trade_detail_page(request: Request, position_id: str) -> HTMLResponse:
+    """Read-only detail for one persisted scalper position."""
+    std_css = BASE_DIR / "static" / "scalper_trade_detail.css"
+    std_js = BASE_DIR / "static" / "scalper_trade_detail.js"
+
+    def _mtime_quick(p: Path) -> str:
+        try:
+            return str(int(p.stat().st_mtime))
+        except OSError:
+            return "1"
+
+    return templates.TemplateResponse(
+        "scalper_trade_detail.html",
+        {
+            "request": request,
+            "position_id": position_id,
+            "css_ver": _mtime_quick(std_css),
+            "js_ver": _mtime_quick(std_js),
+        },
+    )
+
+
+@app.get("/api/scalper/alerts")
+async def api_scalper_alerts(limit: int = 50) -> JSONResponse:
+    """Recent scalper alerts (newest first). Returns an empty list when
+    the engine isn't running."""
+    if SCALPER_ENGINE is None:
+        return JSONResponse({"enabled": CONFIG.scalper_enabled, "alerts": []})
+    return JSONResponse({
+        "enabled": True,
+        "alerts": SCALPER_ENGINE.alerts_snapshot(limit=limit),
+    })
+
+
+@app.post("/api/scalper/test-order")
+async def api_scalper_test_order() -> JSONResponse:
+    """Run non-executable IBKR what-if validations for scalper order plumbing."""
+    from ib_async import LimitOrder, Option
+
+    def clean_money(value: Any) -> Optional[float]:
+        try:
+            x = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(x) or abs(x) > 1e100:
+            return None
+        return x
+
+    def state_payload(state: Any) -> Dict[str, Any]:
+        return {
+            "status": getattr(state, "status", None),
+            "warning_text": getattr(state, "warningText", None),
+            "init_margin_change": clean_money(getattr(state, "initMarginChange", None)),
+            "maint_margin_change": clean_money(getattr(state, "maintMarginChange", None)),
+            "equity_with_loan_before": clean_money(getattr(state, "equityWithLoanBefore", None)),
+            "equity_with_loan_after": clean_money(getattr(state, "equityWithLoanAfter", None)),
+            "min_commission": clean_money(getattr(state, "minCommission", None)),
+            "max_commission": clean_money(getattr(state, "maxCommission", None)),
+        }
+
+    symbol = CONFIG.scalper_symbol.upper()
+    client = IBKRClient(
+        CONFIG.ib_host,
+        CONFIG.ib_port,
+        CONFIG.scalper_client_id + 60,
+        CONFIG.market_data_type,
+    )
+    try:
+        await client.connect()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"IBKR connect failed: {e}")
+
+    result: Dict[str, Any] = {
+        "symbol": symbol,
+        "what_if": True,
+        "executable": False,
+        "stock": None,
+        "option": None,
+    }
+    try:
+        stock = await client.qualify_stock(symbol)
+        if stock is None:
+            result["stock"] = {"ok": False, "error": "qualify_stock returned None"}
+            return JSONResponse(result)
+
+        stock_order = LimitOrder("BUY", 1, 1.00, tif="DAY", outsideRth=False)
+        stock_order.whatIf = True
+        stock_order.transmit = True  # IBKR requires this flag even for what-if.
+        try:
+            stock_state = await client.ib.whatIfOrderAsync(stock, stock_order)
+            result["stock"] = {
+                "ok": True,
+                "contract": symbol,
+                "action": "BUY",
+                "quantity": 1,
+                "limit_price": 1.00,
+                **state_payload(stock_state),
+            }
+        except Exception as e:  # noqa: BLE001
+            result["stock"] = {"ok": False, "error": str(e)}
+
+        price: Optional[float] = None
+        if SCALPER_FEED is not None:
+            try:
+                feed_state = SCALPER_FEED.state_summary()
+                price = clean_money(feed_state.get("last_5s_close"))
+            except Exception:  # noqa: BLE001
+                price = None
+
+        if price is None or price <= 0:
+            result["option"] = {
+                "ok": False,
+                "error": "no live scalper SPY price available",
+            }
+            return JSONResponse(result)
+
+        try:
+            chain = await client.get_option_chain_params(stock)
+            if not chain:
+                result["option"] = {"ok": False, "error": "no option chain returned"}
+                return JSONResponse(result)
+
+            snap = await client.atm_option_snapshot(
+                stock,
+                underlying_price=price,
+                right="P",
+                dte_target=CONFIG.scalper_dte_target,
+                dte_min=0,
+                dte_max=CONFIG.scalper_dte_max,
+                wait_seconds=CONFIG.scalper_option_tick_wait_s,
+                chain_params=chain,
+                liquidity_aware=True,
+                n_strike_candidates=3,
+                max_strike_drift_pct=0.01,
+                min_open_interest=100,
+            )
+            if snap is None or snap.mid is None or snap.mid <= 0:
+                result["option"] = {
+                    "ok": False,
+                    "error": "no usable SPY option snapshot/mid",
+                }
+                return JSONResponse(result)
+
+            option_contract = Option(
+                symbol,
+                snap.expiry,
+                float(snap.strike),
+                snap.right,
+                "SMART",
+                currency="USD",
+                tradingClass=chain.get("trading_class"),
+            )
+            qualified = await client.ib.qualifyContractsAsync(option_contract)
+            if not qualified:
+                result["option"] = {"ok": False, "error": "option qualify failed"}
+                return JSONResponse(result)
+
+            limit_px = round(float(snap.mid), 2)
+            option_order = LimitOrder("BUY", 1, limit_px, tif="DAY", outsideRth=False)
+            option_order.whatIf = True
+            option_order.transmit = True
+            option_state = await client.ib.whatIfOrderAsync(qualified[0], option_order)
+            result["option"] = {
+                "ok": True,
+                "contract": f"{symbol} {snap.expiry} {snap.strike:.2f}{snap.right}",
+                "action": "BUY",
+                "quantity": 1,
+                "limit_price": limit_px,
+                "underlying_price": price,
+                "bid": snap.bid,
+                "ask": snap.ask,
+                "mid": snap.mid,
+                "open_interest": snap.open_interest,
+                "spread_pct": snap.spread_pct,
+                **state_payload(option_state),
+            }
+        except Exception as e:  # noqa: BLE001
+            result["option"] = {"ok": False, "error": str(e)}
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return JSONResponse(result)
+
+
 @app.get("/api/health")
 async def api_health() -> JSONResponse:
     """One-stop health snapshot so the UI can render a degraded-mode banner."""
@@ -1046,6 +1929,8 @@ async def api_backtest_runs_list() -> JSONResponse:
         # Attach live progress if still in flight.
         live = _BT_JOBS.get(int(r["id"]))
         if live:
+            r["status"] = live.get("status") or r.get("status")
+            r["stage"] = live.get("stage")
             r["progress"] = {"done": live["done"], "total": live["total"],
                              "current_date": live["current_date"]}
     return JSONResponse({"runs": _clean(runs)})
@@ -1061,8 +1946,9 @@ async def api_backtest_status(run_id: int) -> JSONResponse:
     live = _BT_JOBS.get(int(run_id), {})
     return JSONResponse(_clean({
         "run_id": run_id,
-        "status": run.get("status"),
+        "status": live.get("status") or run.get("status"),
         "db_status": run.get("status"),
+        "stage": live.get("stage"),
         "progress": {
             "done": live.get("done", 0),
             "total": live.get("total", 0),
@@ -1122,6 +2008,16 @@ async def api_backtest_candidates(
 # --------------------------------------------------------------------- #
 class BacktestReplayRequest(BaseModel):
     forward_days: Optional[int] = 30
+    auto_fetch_5m: Optional[bool] = Field(
+        default=True,
+        description="Fetch missing 5m bars from IBKR before replay.",
+    )
+    fetch_5m_concurrency: Optional[int] = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Max concurrent IBKR 5m historical requests.",
+    )
     take_profit_only: Optional[bool] = Field(
         default=False,
         description="If true, replay ignores stop-loss touches; exits on target, timestop, or end of 5m data only.",
@@ -1132,9 +2028,7 @@ class BacktestReplayRequest(BaseModel):
 async def api_backtest_replay(run_id: int, req: BacktestReplayRequest) -> JSONResponse:
     """Run the intraday trigger replay over an existing run's candidates.
 
-    Requires that ``bt_fetch_5m`` has been run for this ``run_id`` first
-    (we surface a 412 with the expected CLI hint if no 5m bars exist
-    for any of the candidates).
+    By default, this fetches any missing 5m bars from IBKR before replay.
     """
     if CACHE is None:
         raise HTTPException(status_code=400, detail="cache disabled")
@@ -1160,6 +2054,23 @@ async def api_backtest_replay(run_id: int, req: BacktestReplayRequest) -> JSONRe
 
     async def _task() -> None:
         try:
+            if bool(req.auto_fetch_5m):
+                from backtest.bt_fetch_5m import fetch_5m_for_run
+
+                state["stage"] = "fetch_5m"
+                state["status"] = "running"
+                state["current_date"] = "fetching missing 5m bars"
+                fetch_summary = await fetch_5m_for_run(
+                    int(run_id),
+                    cache=CACHE,
+                    cfg=CONFIG,
+                    forward_days=int(req.forward_days or 30),
+                    concurrency=int(req.fetch_5m_concurrency or 4),
+                    progress_cb=_progress,
+                )
+                state["fetch_5m"] = fetch_summary
+
+            state["stage"] = "replay"
             state["status"] = "running"
             summary = await asyncio.to_thread(
                 run_replay,
@@ -1179,6 +2090,184 @@ async def api_backtest_replay(run_id: int, req: BacktestReplayRequest) -> JSONRe
 
     asyncio.create_task(_task())
     return JSONResponse({"run_id": run_id, "status": "queued", "stage": "replay"})
+
+
+class BacktestScalperReplayRequest(BaseModel):
+    start: str = Field(..., description="YYYY-MM-DD")
+    end: str = Field(..., description="YYYY-MM-DD")
+    symbol: Optional[str] = "SPY"
+    fetch_missing: Optional[bool] = Field(
+        default=True,
+        description="Fetch missing native 1m/5m/15m and 5s bars from IBKR before replay.",
+    )
+    fetch_1m: Optional[bool] = True
+    fetch_5m: Optional[bool] = True
+    fetch_15m: Optional[bool] = True
+    fetch_5s: Optional[bool] = True
+    fetch_5s_sleep_seconds: Optional[float] = Field(
+        default=10.5,
+        ge=0.0,
+        le=120.0,
+        description="Delay between 5s historical chunks to avoid IBKR pacing.",
+    )
+
+
+@app.post("/api/backtest/scalper/replay")
+async def api_backtest_scalper_replay(req: BacktestScalperReplayRequest) -> JSONResponse:
+    """Fetch real SPY intraday bars if needed, then run scalper replay."""
+    if CACHE is None:
+        raise HTTPException(status_code=400, detail="cache disabled")
+    try:
+        start_d = Date.fromisoformat(req.start)
+        end_d = Date.fromisoformat(req.end)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"bad date: {e}") from e
+    if end_d < start_d:
+        raise HTTPException(status_code=400, detail="end must be >= start")
+
+    symbol = (req.symbol or CONFIG.scalper_symbol or "SPY").upper()
+    run_id = CACHE.bt_run_create(
+        label=f"scalper {symbol}",
+        start_date=start_d,
+        end_date=end_d,
+        universe=[symbol],
+        cfg_summary={
+            "mode": "scalper_replay",
+            "symbol": symbol,
+            "auto_fetch": bool(req.fetch_missing),
+            "fetch_1m": bool(req.fetch_1m),
+            "fetch_5m": bool(req.fetch_5m),
+            "fetch_15m": bool(req.fetch_15m),
+            "fetch_5s": bool(req.fetch_5s),
+            "synthetic_5s_from_5m": "fallback",
+            "impulse_pullback": CONFIG.scalper_impulse_pullback_enabled,
+            "big_candle": CONFIG.scalper_big_candle_enabled,
+            "breakout_retest": CONFIG.scalper_breakout_retest_enabled,
+            "vwap_gain": CONFIG.scalper_vwap_gain_enabled,
+            "vwap_loss": CONFIG.scalper_vwap_loss_enabled,
+            "vwap_band_reversal": CONFIG.scalper_vwap_band_reversal_enabled,
+            "vwap_trend_continuation": CONFIG.scalper_vwap_trend_continuation_enabled,
+            "vwap_trend_start": CONFIG.scalper_vwap_trend_start_enabled,
+            "vwap_reclaim": CONFIG.scalper_vwap_reclaim_enabled,
+        },
+        notes="scalper replay queued",
+    )
+
+    state: Dict[str, Any] = {
+        "run_id": run_id,
+        "status": "queued",
+        "stage": "scalper_replay",
+        "done": 0,
+        "total": 0,
+        "current_date": None,
+        "error": None,
+    }
+    _BT_JOBS[run_id] = state
+
+    def _progress(done: int, total: int, label: str) -> None:
+        state["done"] = done
+        state["total"] = total
+        state["current_date"] = label
+        state["status"] = "running"
+
+    async def _task() -> None:
+        try:
+            if bool(req.fetch_missing):
+                if bool(req.fetch_1m):
+                    from backtest.bt_fetch_intraday import fetch_intraday_range
+
+                    state["stage"] = "fetch_1m"
+                    state["status"] = "running"
+                    state["current_date"] = f"{symbol} 1m bars"
+                    state["fetch_1m"] = await fetch_intraday_range(
+                        symbol=symbol,
+                        start=start_d,
+                        end=end_d,
+                        timeframe="1m",
+                        cache=CACHE,
+                        cfg=CONFIG,
+                        progress_cb=_progress,
+                    )
+                if bool(req.fetch_5m):
+                    from backtest.bt_fetch_5m import fetch_5m_range
+
+                    state["stage"] = "fetch_5m"
+                    state["status"] = "running"
+                    state["current_date"] = f"{symbol} 5m bars"
+                    state["fetch_5m"] = await fetch_5m_range(
+                        symbol=symbol,
+                        start=start_d,
+                        end=end_d,
+                        cache=CACHE,
+                        cfg=CONFIG,
+                        concurrency=1,
+                        progress_cb=_progress,
+                    )
+                if bool(req.fetch_15m):
+                    from backtest.bt_fetch_intraday import fetch_intraday_range
+
+                    state["stage"] = "fetch_15m"
+                    state["status"] = "running"
+                    state["current_date"] = f"{symbol} 15m bars"
+                    state["fetch_15m"] = await fetch_intraday_range(
+                        symbol=symbol,
+                        start=start_d,
+                        end=end_d,
+                        timeframe="15m",
+                        cache=CACHE,
+                        cfg=CONFIG,
+                        progress_cb=_progress,
+                    )
+                if bool(req.fetch_5s):
+                    from backtest.bt_fetch_5s import fetch_5s as fetch_5s_bars
+
+                    state["stage"] = "fetch_5s"
+                    state["status"] = "running"
+                    state["current_date"] = f"{symbol} 5s bars"
+                    state["fetch_5s"] = await fetch_5s_bars(
+                        symbol=symbol,
+                        start=start_d,
+                        end=end_d,
+                        run_id=None,
+                        sleep_seconds=float(req.fetch_5s_sleep_seconds or 10.5),
+                        force=False,
+                        cache=CACHE,
+                        cfg=CONFIG,
+                        progress_cb=_progress,
+                    )
+
+            from backtest.bt_scalper_replay import run_scalper_replay
+
+            state["stage"] = "scalper_replay"
+            state["status"] = "running"
+            summary = await asyncio.to_thread(
+                run_scalper_replay,
+                symbol=symbol,
+                run_id=int(run_id),
+                cache=CACHE,
+                cfg=CONFIG,
+                progress_cb=_progress,
+            )
+            state["status"] = "replay_done"
+            state["summary"] = summary
+        except Exception as e:  # noqa: BLE001
+            log.exception("scalper replay run %s failed", run_id)
+            state["status"] = "failed"
+            state["error"] = str(e)
+            with contextlib.suppress(Exception):
+                CACHE.bt_run_update(
+                    int(run_id),
+                    status="failed",
+                    notes=f"scalper replay error: {e}",
+                    finished=True,
+                )
+
+    asyncio.create_task(_task())
+    return JSONResponse({
+        "run_id": run_id,
+        "status": "queued",
+        "stage": "scalper_replay",
+    })
 
 
 @app.get("/api/backtest/runs/{run_id}/trades")
@@ -1358,6 +2447,8 @@ async def api_backtest_summary(run_id: int) -> JSONResponse:
             (run_id,),
         ).fetchall()
         symbols_in_run = [r["symbol"] for r in sym_rows]
+        if not symbols_in_run and universe:
+            symbols_in_run = [str(s).upper() for s in universe]
         if symbols_in_run:
             placeholders = ",".join("?" * len(symbols_in_run))
             covered = c.execute(
@@ -1395,6 +2486,21 @@ async def api_backtest_summary(run_id: int) -> JSONResponse:
                 "profit_factor": pf,
                 "sum_return": float(sub["pct_return"].sum()),
             }
+    enabled_scalper_profiles: List[str] = []
+    if cfg_summary.get("mode") == "scalper_replay":
+        enabled_scalper_profiles = [
+            key for key in SCALPER_STRATEGY_FLAGS
+            if cfg_summary.get(key) is True
+        ]
+        for prof in enabled_scalper_profiles:
+            profile_perf.setdefault(prof, {
+                "n": 0,
+                "win_rate": 0.0,
+                "avg_return": 0.0,
+                "profit_factor": 0.0,
+                "sum_return": 0.0,
+                "enabled": True,
+            })
 
     # Pull the most informative bits of cfg_summary up to the top level
     # so the UI doesn't have to know the schema. Inherit what's missing
@@ -1438,6 +2544,11 @@ async def api_backtest_summary(run_id: int) -> JSONResponse:
             "by_exit_reason": outcomes,
             "by_profile": profile_perf,
         },
+        "scalper_replay": {
+            "enabled_profiles": enabled_scalper_profiles,
+            "signals_by_strategy": cfg_summary.get("scalper_replay_signals_by_strategy") or {},
+            "rejections_by_strategy": cfg_summary.get("scalper_replay_rejections_by_strategy") or {},
+        },
         "bars_5m_coverage": {
             "symbols_in_run": len(symbols_in_run),
             "symbols_with_bars": int(covered),
@@ -1456,9 +2567,24 @@ async def trade_detail_page(request: Request, trade_id: int) -> HTMLResponse:
     metadata rendering happens client-side from ``/api/backtest/trades/{id}``
     so the same data surface powers both humans and scripts.
     """
+    # Cache-bust the static JS/CSS so edits to trade_detail.{js,css}
+    # are picked up without a hard reload. Falls back to a constant
+    # if either file is unreadable.
+    def _mtime(p: Path) -> str:
+        try:
+            return str(int(p.stat().st_mtime))
+        except OSError:
+            return "0"
+    js_ver = _mtime(BASE_DIR / "static" / "trade_detail.js")
+    css_ver = _mtime(BASE_DIR / "static" / "trade_detail.css")
     return templates.TemplateResponse(
         "trade_detail.html",
-        {"request": request, "trade_id": trade_id},
+        {
+            "request": request,
+            "trade_id": trade_id,
+            "js_ver": js_ver,
+            "css_ver": css_ver,
+        },
     )
 
 
@@ -1466,9 +2592,11 @@ async def trade_detail_page(request: Request, trade_id: int) -> HTMLResponse:
 async def api_trade_detail(trade_id: int) -> JSONResponse:
     """Full detail payload for a single trade: the trade row itself, the
     originating candidate (for score/level/invalidation), a window of
-    daily bars (~90 sessions of broader context), a window of 5m bars
-    (entry/exit focus), and the latest known price so the UI can show
-    "current price" on symbols with ongoing cache updates.
+    daily bars (~90 sessions of broader context), 5m bars (entry/exit
+    focus), 1m setup bars for closed-candle scalper triggers, a focused
+    5s window around fire/exit when available, and
+    the latest known price so the UI can show "current price" on symbols
+    with ongoing cache updates.
     """
     if CACHE is None:
         raise HTTPException(status_code=400, detail="cache disabled")
@@ -1561,17 +2689,135 @@ async def api_trade_detail(trade_id: int) -> JSONResponse:
     # fire if still open). Plenty of room for the user to see the setup
     # building up and the exit playing out without downloading months
     # of tick data for a 2-hour trade.
+    def _intraday_vwap_by_ts(df: Any) -> Dict[Any, float]:
+        """Return cumulative session VWAP keyed by each intraday bar ts."""
+        out: Dict[Any, float] = {}
+        if df is None or df.empty:
+            return out
+        session_date = None
+        pv_sum = 0.0
+        vol_sum = 0.0
+        for ts, r in df.iterrows():
+            day = pd.Timestamp(ts).date()
+            if day != session_date:
+                session_date = day
+                pv_sum = 0.0
+                vol_sum = 0.0
+            vol = float(r.get("volume") or 0.0)
+            high = r.get("high")
+            low = r.get("low")
+            close = r.get("close")
+            if vol <= 0 or not (pd_notna(high) and pd_notna(low) and pd_notna(close)):
+                out[ts] = pv_sum / vol_sum if vol_sum > 0 else None
+                continue
+            typical = (float(high) + float(low) + float(close)) / 3.0
+            pv_sum += typical * vol
+            vol_sum += vol
+            out[ts] = pv_sum / vol_sum if vol_sum > 0 else None
+        return out
+
+    def _intraday_decision_indicators_by_ts(df: Any) -> Dict[Any, Dict[str, Optional[float]]]:
+        """Return the same intraday decision overlays used on the live scalper chart."""
+        out: Dict[Any, Dict[str, Optional[float]]] = {}
+        if df is None or df.empty:
+            return out
+        session_date = None
+        pv_sum = 0.0
+        p2v_sum = 0.0
+        vol_sum = 0.0
+        ema9: Optional[float] = None
+        ema21: Optional[float] = None
+        seed9: List[float] = []
+        seed21: List[float] = []
+        alpha9 = 2.0 / (9 + 1)
+        alpha21 = 2.0 / (21 + 1)
+
+        for ts, r in df.iterrows():
+            day = pd.Timestamp(ts).date()
+            if day != session_date:
+                session_date = day
+                pv_sum = 0.0
+                p2v_sum = 0.0
+                vol_sum = 0.0
+                ema9 = None
+                ema21 = None
+                seed9 = []
+                seed21 = []
+
+            high = r.get("high")
+            low = r.get("low")
+            close = r.get("close")
+            vwap: Optional[float] = None
+            upper: Optional[float] = None
+            lower: Optional[float] = None
+
+            if pd_notna(high) and pd_notna(low) and pd_notna(close):
+                h = float(high)
+                l = float(low)
+                c = float(close)
+                vol = float(r.get("volume") or 0.0)
+                weight = vol if vol > 0 else 1.0
+                typical = (h + l + c) / 3.0
+                pv_sum += typical * weight
+                p2v_sum += typical * typical * weight
+                vol_sum += weight
+                vwap = pv_sum / max(vol_sum, 1e-9)
+                variance = max((p2v_sum / max(vol_sum, 1e-9)) - vwap * vwap, 0.0)
+                stdev = variance ** 0.5
+                upper = vwap + stdev
+                lower = vwap - stdev
+
+                if ema9 is None:
+                    seed9.append(c)
+                    if len(seed9) >= 9:
+                        ema9 = sum(seed9) / len(seed9)
+                else:
+                    ema9 = alpha9 * c + (1.0 - alpha9) * ema9
+                if ema21 is None:
+                    seed21.append(c)
+                    if len(seed21) >= 21:
+                        ema21 = sum(seed21) / len(seed21)
+                else:
+                    ema21 = alpha21 * c + (1.0 - alpha21) * ema21
+
+            out[ts] = {
+                "vwap": vwap,
+                "upper": upper,
+                "lower": lower,
+                "ema9": ema9,
+                "ema21": ema21,
+            }
+        return out
+
     bars_5m: List[Dict[str, Any]] = []
+    bars_15m: List[Dict[str, Any]] = []
+    bars_15m_source: Optional[str] = None
     if fire_dt is not None:
         start5 = fire_dt - _td(days=3)
         end_anchor = exit_dt if exit_dt is not None else fire_dt
         end5 = end_anchor + _td(days=3)
+        df5 = None
         try:
             df5 = CACHE.bars_5m_get(symbol, start=start5, end=end5)
         except Exception:  # noqa: BLE001
             df5 = None
+        if (df5 is None or df5.empty) and hasattr(CACHE, "bars_5s_get"):
+            try:
+                df5s = CACHE.bars_5s_get(symbol, start=start5, end=end5)
+            except Exception:  # noqa: BLE001
+                df5s = None
+            if df5s is not None and not df5s.empty:
+                df5 = df5s.resample("5min", label="left", closed="left").agg({
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }).dropna(subset=["open", "high", "low", "close"])
         if df5 is not None and not df5.empty:
+            ind_5m = _intraday_decision_indicators_by_ts(df5)
             for ts, r in df5.iterrows():
+                ind = ind_5m.get(ts, {})
                 bars_5m.append({
                     "time": int(ts.timestamp()),  # UNIX seconds (UTC)
                     "open": float(r["open"]) if pd_notna(r.get("open")) else None,
@@ -1579,6 +2825,160 @@ async def api_trade_detail(trade_id: int) -> JSONResponse:
                     "low":  float(r["low"])  if pd_notna(r.get("low"))  else None,
                     "close": float(r["close"]) if pd_notna(r.get("close")) else None,
                     "volume": float(r["volume"]) if pd_notna(r.get("volume")) else 0.0,
+                    "vwap": float(ind["vwap"]) if pd_notna(ind.get("vwap")) else None,
+                    "upper": float(ind["upper"]) if pd_notna(ind.get("upper")) else None,
+                    "lower": float(ind["lower"]) if pd_notna(ind.get("lower")) else None,
+                    "ema9": float(ind["ema9"]) if pd_notna(ind.get("ema9")) else None,
+                    "ema21": float(ind["ema21"]) if pd_notna(ind.get("ema21")) else None,
+                })
+        try:
+            df15 = CACHE.bars_15m_get(symbol, start=start5, end=end5)
+            source15 = "native 15m"
+        except Exception:  # noqa: BLE001
+            df15 = None
+            source15 = None
+        if (df15 is None or df15.empty) and df5 is not None and not df5.empty:
+            try:
+                df15 = df5.resample("15min", label="left", closed="left").agg({
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }).dropna(subset=["open", "high", "low", "close"])
+                source15 = "5m resample"
+            except Exception:  # noqa: BLE001
+                df15 = None
+        if df15 is not None and not df15.empty:
+            ind_15m = _intraday_decision_indicators_by_ts(df15)
+            for ts, r in df15.iterrows():
+                ind = ind_15m.get(ts, {})
+                bars_15m.append({
+                    "time": int(ts.timestamp()),  # UNIX seconds (UTC)
+                    "open": float(r["open"]) if pd_notna(r.get("open")) else None,
+                    "high": float(r["high"]) if pd_notna(r.get("high")) else None,
+                    "low":  float(r["low"])  if pd_notna(r.get("low"))  else None,
+                    "close": float(r["close"]) if pd_notna(r.get("close")) else None,
+                    "volume": float(r["volume"]) if pd_notna(r.get("volume")) else 0.0,
+                    "vwap": float(ind["vwap"]) if pd_notna(ind.get("vwap")) else None,
+                    "upper": float(ind["upper"]) if pd_notna(ind.get("upper")) else None,
+                    "lower": float(ind["lower"]) if pd_notna(ind.get("lower")) else None,
+                    "ema9": float(ind["ema9"]) if pd_notna(ind.get("ema9")) else None,
+                    "ema21": float(ind["ema21"]) if pd_notna(ind.get("ema21")) else None,
+                })
+            if bars_15m:
+                bars_15m_source = source15 or "15m"
+
+    # 1m setup window + 5s execution window. The closed-1m scalpers fire
+    # from native 1m candles when available, while exits are replayed on
+    # 5s bars. We only fall back to 5s-resampled 1m when native 1m is
+    # missing for older replay runs.
+    bars_1m: List[Dict[str, Any]] = []
+    bars_1m_source: Optional[str] = None
+
+    # 5s window: keep it tight around the actual trade. Loading several
+    # full days of 5-second candles would make the detail page sluggish
+    # and visually noisy; scalper trades usually complete in minutes.
+    bars_5s: List[Dict[str, Any]] = []
+    if fire_dt is not None and hasattr(CACHE, "bars_5s_get"):
+        start5s = fire_dt - _td(minutes=30)
+        if exit_dt is not None and (exit_dt - fire_dt) <= _td(hours=4):
+            end5s = exit_dt + _td(minutes=30)
+        else:
+            end5s = fire_dt + _td(minutes=90)
+        session_start = pd.Timestamp(fire_dt).normalize().to_pydatetime()
+        try:
+            df1m_native = CACHE.bars_1m_get(symbol, start=session_start, end=end5s)
+        except Exception:  # noqa: BLE001
+            df1m_native = None
+        try:
+            df5s_session = CACHE.bars_5s_get(symbol, start=session_start, end=end5s)
+        except Exception:  # noqa: BLE001
+            df5s_session = None
+        if df5s_session is not None and not df5s_session.empty:
+            ind_5s = _intraday_decision_indicators_by_ts(df5s_session)
+            df5s_focus = df5s_session.loc[
+                (df5s_session.index >= pd.Timestamp(start5s))
+                & (df5s_session.index <= pd.Timestamp(end5s))
+            ]
+        else:
+            ind_5s = {}
+            try:
+                df5s_focus = CACHE.bars_5s_get(symbol, start=start5s, end=end5s)
+            except Exception:  # noqa: BLE001
+                df5s_focus = None
+            if df5s_focus is not None and not df5s_focus.empty:
+                ind_5s = _intraday_decision_indicators_by_ts(df5s_focus)
+        df1m_source = df1m_native
+        source_label = "native 1m"
+        if df1m_source is None or df1m_source.empty:
+            df1m_source = df5s_session
+            source_label = "5s session resample"
+        if (df1m_source is None or df1m_source.empty) and df5s_focus is not None:
+            df1m_source = df5s_focus
+            source_label = "5s focus resample"
+        if df1m_source is not None and not df1m_source.empty:
+            try:
+                if source_label == "native 1m":
+                    df1m = df1m_source
+                else:
+                    df1m = df1m_source.resample("1min", label="left", closed="left").agg({
+                        "open": "first",
+                        "high": "max",
+                        "low": "min",
+                        "close": "last",
+                        "volume": "sum",
+                    }).dropna(subset=["open", "high", "low", "close"])
+            except Exception:  # noqa: BLE001
+                df1m = None
+            if df1m is not None and not df1m.empty:
+                ind_1m = _intraday_decision_indicators_by_ts(df1m)
+                start1m = fire_dt - _td(hours=2)
+                end1m = end5s
+                df1m_focus = df1m.loc[
+                    (df1m.index >= pd.Timestamp(start1m))
+                    & (df1m.index <= pd.Timestamp(end1m))
+                ]
+                for ts, r in df1m_focus.iterrows():
+                    ind = ind_1m.get(ts, {})
+                    # The scalper signal engine uses closed 1m bar times,
+                    # so expose each resampled bar at bucket end.
+                    ts_end = pd.Timestamp(ts) + pd.Timedelta(minutes=1)
+                    bars_1m.append({
+                        "time": int(ts_end.timestamp()),  # UNIX seconds (UTC)
+                        "open": float(r["open"]) if pd_notna(r.get("open")) else None,
+                        "high": float(r["high"]) if pd_notna(r.get("high")) else None,
+                        "low":  float(r["low"])  if pd_notna(r.get("low"))  else None,
+                        "close": float(r["close"]) if pd_notna(r.get("close")) else None,
+                        "volume": float(r["volume"]) if pd_notna(r.get("volume")) else 0.0,
+                        "vwap": float(ind["vwap"]) if pd_notna(ind.get("vwap")) else None,
+                        "upper": float(ind["upper"]) if pd_notna(ind.get("upper")) else None,
+                        "lower": float(ind["lower"]) if pd_notna(ind.get("lower")) else None,
+                        "ema9": float(ind["ema9"]) if pd_notna(ind.get("ema9")) else None,
+                        "ema21": float(ind["ema21"]) if pd_notna(ind.get("ema21")) else None,
+                    })
+                if bars_1m:
+                    bars_1m_source = source_label
+        if df5s_focus is not None and not df5s_focus.empty:
+            for ts, r in df5s_focus.iterrows():
+                ind = ind_5s.get(ts, {})
+                # The live/scalper replay engine treats a 5s bar's
+                # timestamp as the CLOSED bar time, so expose bar end
+                # times here. That keeps FIRE/EXIT markers aligned on
+                # the 5s chart.
+                ts_end = pd.Timestamp(ts) + pd.Timedelta(seconds=5)
+                bars_5s.append({
+                    "time": int(ts_end.timestamp()),  # UNIX seconds (UTC)
+                    "open": float(r["open"]) if pd_notna(r.get("open")) else None,
+                    "high": float(r["high"]) if pd_notna(r.get("high")) else None,
+                    "low":  float(r["low"])  if pd_notna(r.get("low"))  else None,
+                    "close": float(r["close"]) if pd_notna(r.get("close")) else None,
+                    "volume": float(r["volume"]) if pd_notna(r.get("volume")) else 0.0,
+                    "vwap": float(ind["vwap"]) if pd_notna(ind.get("vwap")) else None,
+                    "upper": float(ind["upper"]) if pd_notna(ind.get("upper")) else None,
+                    "lower": float(ind["lower"]) if pd_notna(ind.get("lower")) else None,
+                    "ema9": float(ind["ema9"]) if pd_notna(ind.get("ema9")) else None,
+                    "ema21": float(ind["ema21"]) if pd_notna(ind.get("ema21")) else None,
                 })
 
     # Daily window: last ~120 trading days around the entry (covers a
@@ -1618,8 +3018,14 @@ async def api_trade_detail(trade_id: int) -> JSONResponse:
     # is fresher). Useful to gauge how the setup has aged relative to
     # the target / stop levels at a glance.
     current_price: Optional[float] = None
-    if bars_5m:
+    if bars_5s:
+        current_price = bars_5s[-1].get("close")
+    if current_price is None and bars_1m:
+        current_price = bars_1m[-1].get("close")
+    if current_price is None and bars_5m:
         current_price = bars_5m[-1].get("close")
+    if current_price is None and bars_15m:
+        current_price = bars_15m[-1].get("close")
     if current_price is None and bars_daily:
         current_price = bars_daily[-1].get("close")
 
@@ -1634,12 +3040,23 @@ async def api_trade_detail(trade_id: int) -> JSONResponse:
     except (TypeError, ValueError):
         rr = None
 
+    # Helps the trade-detail chart explain why a 1m candle may not touch
+    # target/stop when the stored exit was walked on coarser bars.
+    _kind = str(trade.get("kind") or "").lower()
+    exit_sim_timeframe = "5s" if _kind == "scalper" else "5m"
+
     return JSONResponse(_clean({
         "trade": trade,
         "candidate": candidate,
         "current_price": current_price,
         "risk_reward": rr,
+        "exit_sim_timeframe": exit_sim_timeframe,
+        "bars_5s": bars_5s,
+        "bars_1m": bars_1m,
+        "bars_1m_source": bars_1m_source,
         "bars_5m": bars_5m,
+        "bars_15m": bars_15m,
+        "bars_15m_source": bars_15m_source,
         "bars_daily": bars_daily,
         "nav": {
             "prev_id": prev_id,

@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import sqlite3
 import threading
+import time
+import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -139,6 +142,59 @@ CREATE TABLE IF NOT EXISTS bars_5m (
     PRIMARY KEY (symbol, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_bars_5m_symbol_ts ON bars_5m(symbol, ts);
+
+CREATE TABLE IF NOT EXISTS bars_1m (
+    symbol TEXT NOT NULL,
+    ts     TEXT NOT NULL,              -- ISO UTC timestamp of bar START
+    open   REAL,
+    high   REAL,
+    low    REAL,
+    close  REAL,
+    volume REAL,
+    PRIMARY KEY (symbol, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bars_1m_symbol_ts ON bars_1m(symbol, ts);
+
+CREATE TABLE IF NOT EXISTS bars_15m (
+    symbol TEXT NOT NULL,
+    ts     TEXT NOT NULL,              -- ISO UTC timestamp of bar START
+    open   REAL,
+    high   REAL,
+    low    REAL,
+    close  REAL,
+    volume REAL,
+    PRIMARY KEY (symbol, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bars_15m_symbol_ts ON bars_15m(symbol, ts);
+
+CREATE TABLE IF NOT EXISTS bars_5s (
+    symbol TEXT NOT NULL,
+    ts     TEXT NOT NULL,              -- ISO UTC timestamp of bar START
+    open   REAL,
+    high   REAL,
+    low    REAL,
+    close  REAL,
+    volume REAL,
+    PRIMARY KEY (symbol, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bars_5s_symbol_ts ON bars_5s(symbol, ts);
+
+CREATE TABLE IF NOT EXISTS ticks (
+    key        TEXT PRIMARY KEY,
+    symbol     TEXT NOT NULL,
+    ts         TEXT NOT NULL,          -- ISO UTC timestamp
+    kind       TEXT NOT NULL,          -- 'last'|'bidask'|'midpoint'
+    price      REAL,
+    size       REAL,
+    bid        REAL,
+    ask        REAL,
+    bid_size   REAL,
+    ask_size   REAL,
+    exchange   TEXT,
+    conditions TEXT,
+    attrib_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ticks_symbol_kind_ts ON ticks(symbol, kind, ts);
 
 CREATE TABLE IF NOT EXISTS backtest_runs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,14 +341,47 @@ class ScannerCache:
     # ------------------------------------------------------------------ #
     # infra
     # ------------------------------------------------------------------ #
+    _CONNECT_RETRIES = 3
+    _CONNECT_BACKOFF_BASE = 0.25  # seconds; grows 0.25 -> 0.5 -> 1.0 with jitter
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+            last_err: Optional[sqlite3.OperationalError] = None
+            conn: Optional[sqlite3.Connection] = None
+            for attempt in range(self._CONNECT_RETRIES):
+                try:
+                    conn = sqlite3.connect(
+                        self.db_path, timeout=30, isolation_level=None
+                    )
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.execute("PRAGMA foreign_keys=ON;")
+                    break
+                except sqlite3.OperationalError as e:
+                    msg = str(e).lower()
+                    if "locked" not in msg and "busy" not in msg:
+                        raise
+                    last_err = e
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    if attempt == self._CONNECT_RETRIES - 1:
+                        break
+                    delay = self._CONNECT_BACKOFF_BASE * (2 ** attempt)
+                    delay += random.uniform(0, delay * 0.25)
+                    log.warning(
+                        "sqlite busy (%s), retrying in %.2fs (attempt %d/%d)",
+                        e, delay, attempt + 1, self._CONNECT_RETRIES,
+                    )
+                    time.sleep(delay)
+            if conn is None:
+                assert last_err is not None
+                raise last_err
             try:
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
-                conn.execute("PRAGMA foreign_keys=ON;")
                 yield conn
             finally:
                 conn.close()
@@ -915,22 +1004,18 @@ class ScannerCache:
             out.append(d)
         return out
 
-    # ------------------------------------------------------------------ #
-    # backtest: 5-minute bars
-    # ------------------------------------------------------------------ #
-    def bars_5m_get(
+    def _bars_timeframe_get(
         self,
         symbol: str,
+        table: str,
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
     ) -> pd.DataFrame:
-        """Return 5-minute bars for ``symbol`` as a UTC-indexed DataFrame.
-
-        ``start`` / ``end`` are inclusive lower/upper bounds (UTC). When
-        both are ``None`` the full history for the symbol is returned.
-        """
+        """Return cached intraday bars as a UTC-indexed DataFrame."""
+        if table not in {"bars_1m", "bars_5m", "bars_15m", "bars_5s"}:
+            raise ValueError(f"unsupported bars table: {table}")
         q = (
-            "SELECT ts, open, high, low, close, volume FROM bars_5m "
+            f"SELECT ts, open, high, low, close, volume FROM {table} "
             "WHERE symbol = ?"
         )
         params: List[Any] = [symbol.upper()]
@@ -948,8 +1033,10 @@ class ScannerCache:
         df["ts"] = pd.to_datetime(df["ts"], utc=True)
         return df.set_index("ts").sort_index()
 
-    def bars_5m_upsert(self, symbol: str, df: pd.DataFrame) -> int:
-        """Insert/replace 5m bars. ``df`` must be UTC-indexed."""
+    def _bars_timeframe_upsert(self, symbol: str, df: pd.DataFrame, table: str) -> int:
+        """Insert/replace cached intraday bars. ``df`` must be UTC-indexed."""
+        if table not in {"bars_1m", "bars_5m", "bars_15m", "bars_5s"}:
+            raise ValueError(f"unsupported bars table: {table}")
         if df is None or df.empty:
             return 0
         sym = symbol.upper()
@@ -968,23 +1055,199 @@ class ScannerCache:
             ))
         with self._connect() as c:
             c.executemany(
-                "INSERT OR REPLACE INTO bars_5m(symbol, ts, open, high, low, close, volume) "
+                f"INSERT OR REPLACE INTO {table}(symbol, ts, open, high, low, close, volume) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
         return len(rows)
 
-    def bars_5m_coverage(self, symbol: str) -> Tuple[Optional[datetime], Optional[datetime]]:
-        """Return ``(min_ts, max_ts)`` for a symbol's 5m cache, or
-        ``(None, None)`` if empty. Used by ``bt_fetch_5m`` for resumability."""
+    def _bars_timeframe_coverage(self, symbol: str, table: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return ``(min_ts, max_ts)`` for a symbol/timeframe cache."""
+        if table not in {"bars_1m", "bars_5m", "bars_15m", "bars_5s"}:
+            raise ValueError(f"unsupported bars table: {table}")
         with self._connect() as c:
             row = c.execute(
-                "SELECT MIN(ts), MAX(ts) FROM bars_5m WHERE symbol = ?",
+                f"SELECT MIN(ts), MAX(ts) FROM {table} WHERE symbol = ?",
                 (symbol.upper(),),
             ).fetchone()
         if not row or row[0] is None:
             return (None, None)
         return (_parse_iso_utc(row[0]), _parse_iso_utc(row[1]))
+
+    # ------------------------------------------------------------------ #
+    # backtest: 1-minute / 5-minute / 15-minute bars
+    # ------------------------------------------------------------------ #
+    def bars_1m_get(
+        self,
+        symbol: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """Return native 1-minute bars for ``symbol`` as a UTC-indexed DataFrame."""
+        return self._bars_timeframe_get(symbol, "bars_1m", start, end)
+
+    def bars_1m_upsert(self, symbol: str, df: pd.DataFrame) -> int:
+        """Insert/replace native 1m bars. ``df`` must be UTC-indexed."""
+        return self._bars_timeframe_upsert(symbol, df, "bars_1m")
+
+    def bars_1m_coverage(self, symbol: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return ``(min_ts, max_ts)`` for a symbol's 1m cache."""
+        return self._bars_timeframe_coverage(symbol, "bars_1m")
+
+    def bars_5m_get(
+        self,
+        symbol: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """Return 5-minute bars for ``symbol`` as a UTC-indexed DataFrame.
+
+        ``start`` / ``end`` are inclusive lower/upper bounds (UTC). When
+        both are ``None`` the full history for the symbol is returned.
+        """
+        return self._bars_timeframe_get(symbol, "bars_5m", start, end)
+
+    def bars_5m_upsert(self, symbol: str, df: pd.DataFrame) -> int:
+        """Insert/replace 5m bars. ``df`` must be UTC-indexed."""
+        return self._bars_timeframe_upsert(symbol, df, "bars_5m")
+
+    def bars_5m_coverage(self, symbol: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return ``(min_ts, max_ts)`` for a symbol's 5m cache, or
+        ``(None, None)`` if empty. Used by ``bt_fetch_5m`` for resumability."""
+        return self._bars_timeframe_coverage(symbol, "bars_5m")
+
+    def bars_15m_get(
+        self,
+        symbol: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """Return native 15-minute bars for ``symbol`` as a UTC-indexed DataFrame."""
+        return self._bars_timeframe_get(symbol, "bars_15m", start, end)
+
+    def bars_15m_upsert(self, symbol: str, df: pd.DataFrame) -> int:
+        """Insert/replace native 15m bars. ``df`` must be UTC-indexed."""
+        return self._bars_timeframe_upsert(symbol, df, "bars_15m")
+
+    def bars_15m_coverage(self, symbol: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return ``(min_ts, max_ts)`` for a symbol's 15m cache."""
+        return self._bars_timeframe_coverage(symbol, "bars_15m")
+
+    # ------------------------------------------------------------------ #
+    # backtest: 5-second bars
+    # ------------------------------------------------------------------ #
+    def bars_5s_get(
+        self,
+        symbol: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """Return 5-second bars for ``symbol`` as a UTC-indexed DataFrame."""
+        return self._bars_timeframe_get(symbol, "bars_5s", start, end)
+
+    def bars_5s_upsert(self, symbol: str, df: pd.DataFrame) -> int:
+        """Insert/replace 5s bars. ``df`` must be UTC-indexed."""
+        return self._bars_timeframe_upsert(symbol, df, "bars_5s")
+
+    def bars_5s_coverage(self, symbol: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return ``(min_ts, max_ts)`` for a symbol's 5s cache."""
+        return self._bars_timeframe_coverage(symbol, "bars_5s")
+
+    # ------------------------------------------------------------------ #
+    # backtest: historical ticks
+    # ------------------------------------------------------------------ #
+    def ticks_get(
+        self,
+        symbol: str,
+        kind: str,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> pd.DataFrame:
+        """Return cached historical ticks as a UTC-indexed DataFrame."""
+        tick_kind = str(kind).lower()
+        q = (
+            "SELECT ts, price, size, bid, ask, bid_size, ask_size, "
+            "exchange, conditions, attrib_json FROM ticks "
+            "WHERE symbol = ? AND kind = ?"
+        )
+        params: List[Any] = [symbol.upper(), tick_kind]
+        if start is not None:
+            q += " AND ts >= ?"
+            params.append(_to_iso(start))
+        if end is not None:
+            q += " AND ts <= ?"
+            params.append(_to_iso(end))
+        q += " ORDER BY ts"
+        with self._connect() as c:
+            df = pd.read_sql_query(q, c, params=params)
+        if df.empty:
+            return df
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        return df.set_index("ts").sort_index()
+
+    def ticks_upsert(self, symbol: str, kind: str, df: pd.DataFrame) -> int:
+        """Insert cached historical ticks.
+
+        ``df`` must be UTC-indexed and may contain any subset of:
+        price, size, bid, ask, bid_size, ask_size, exchange, conditions,
+        attrib_json.
+        """
+        if df is None or df.empty:
+            return 0
+        sym = symbol.upper()
+        tick_kind = str(kind).lower()
+        cols = {c.lower(): c for c in df.columns}
+        rows: List[Tuple[Any, ...]] = []
+        for idx, row in df.iterrows():
+            ts = _to_iso(idx)
+            price = _maybe_float(row.get(cols.get("price"))) if cols.get("price") else None
+            size = _maybe_float(row.get(cols.get("size"))) if cols.get("size") else None
+            bid = _maybe_float(row.get(cols.get("bid"))) if cols.get("bid") else None
+            ask = _maybe_float(row.get(cols.get("ask"))) if cols.get("ask") else None
+            bid_size = _maybe_float(row.get(cols.get("bid_size"))) if cols.get("bid_size") else None
+            ask_size = _maybe_float(row.get(cols.get("ask_size"))) if cols.get("ask_size") else None
+            exchange = row.get(cols.get("exchange")) if cols.get("exchange") else None
+            conditions = row.get(cols.get("conditions")) if cols.get("conditions") else None
+            attrib = row.get(cols.get("attrib_json")) if cols.get("attrib_json") else None
+            if attrib is not None and not isinstance(attrib, str):
+                attrib = json.dumps(attrib, default=str)
+            key_src = "|".join(str(x) for x in (
+                sym, tick_kind, ts, price, size, bid, ask,
+                bid_size, ask_size, exchange, conditions, attrib,
+            ))
+            key = hashlib.sha1(key_src.encode("utf-8")).hexdigest()
+            rows.append((
+                key, sym, ts, tick_kind, price, size, bid, ask,
+                bid_size, ask_size,
+                str(exchange) if exchange is not None else None,
+                str(conditions) if conditions is not None else None,
+                str(attrib) if attrib is not None else None,
+            ))
+        with self._connect() as c:
+            c.executemany(
+                """
+                INSERT OR IGNORE INTO ticks
+                (key, symbol, ts, kind, price, size, bid, ask, bid_size,
+                 ask_size, exchange, conditions, attrib_json)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def ticks_coverage(
+        self, symbol: str, kind: str
+    ) -> Tuple[Optional[datetime], Optional[datetime], int]:
+        """Return ``(min_ts, max_ts, rows)`` for one symbol/tick kind."""
+        with self._connect() as c:
+            row = c.execute(
+                "SELECT MIN(ts), MAX(ts), COUNT(*) FROM ticks "
+                "WHERE symbol = ? AND kind = ?",
+                (symbol.upper(), str(kind).lower()),
+            ).fetchone()
+        if not row or row[0] is None:
+            return (None, None, 0)
+        return (_parse_iso_utc(row[0]), _parse_iso_utc(row[1]), int(row[2] or 0))
 
     # ------------------------------------------------------------------ #
     # backtest: runs, candidates, trades
@@ -1022,6 +1285,7 @@ class ScannerCache:
         *,
         status: Optional[str] = None,
         notes: Optional[str] = None,
+        cfg_summary: Optional[Dict[str, Any]] = None,
         finished: bool = False,
     ) -> None:
         sets: List[str] = []
@@ -1032,6 +1296,9 @@ class ScannerCache:
         if notes is not None:
             sets.append("notes = ?")
             params.append(notes)
+        if cfg_summary is not None:
+            sets.append("cfg_json = ?")
+            params.append(json.dumps(cfg_summary, default=str))
         if finished:
             sets.append("finished_at = ?")
             params.append(_utcnow_iso())
@@ -1177,18 +1444,25 @@ class ScannerCache:
             ).fetchall()
         return [(r[0], r[1]) for r in rows]
 
-    def bt_trades_clear(self, run_id: int) -> int:
-        """Delete every ``backtest_trades`` row for ``run_id``.
+    def bt_trades_clear(self, run_id: int, kind: Optional[str] = None) -> int:
+        """Delete ``backtest_trades`` rows for ``run_id``.
 
         Call this at the start of a replay so re-running the same run
         replaces rather than appends (the insert path is append-only).
+        Pass ``kind`` to clear only one replay family, e.g. ``scalper``.
         Returns the number of rows deleted for logging.
         """
         with self._connect() as c:
-            cur = c.execute(
-                "DELETE FROM backtest_trades WHERE run_id = ?",
-                (int(run_id),),
-            )
+            if kind is None:
+                cur = c.execute(
+                    "DELETE FROM backtest_trades WHERE run_id = ?",
+                    (int(run_id),),
+                )
+            else:
+                cur = c.execute(
+                    "DELETE FROM backtest_trades WHERE run_id = ? AND kind = ?",
+                    (int(run_id), str(kind)),
+                )
             return int(cur.rowcount or 0)
 
     def bt_trades_insert(self, rows: List[Dict[str, Any]]) -> int:
@@ -1272,6 +1546,44 @@ class ScannerCache:
             n = c.execute(q, params).fetchone()[0]
         return int(n or 0)
 
+    def bt_trades_list_by_kind_date(
+        self,
+        *,
+        symbol: str,
+        kind: str,
+        start_date: str,
+        end_date: str,
+        limit: int = 100_000,
+    ) -> List[Dict[str, Any]]:
+        """Return trades for cross-run comparisons by kind/date range."""
+        with self._connect() as c:
+            c.row_factory = sqlite3.Row
+            rows = c.execute(
+                """
+                SELECT * FROM backtest_trades
+                WHERE symbol = ? AND kind = ?
+                  AND as_of_date >= ? AND as_of_date <= ?
+                ORDER BY fire_ts ASC
+                LIMIT ?
+                """,
+                (
+                    symbol.upper(),
+                    str(kind),
+                    str(start_date),
+                    str(end_date),
+                    int(limit),
+                ),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["meta"] = json.loads(d.get("meta_json") or "{}")
+            except Exception:  # noqa: BLE001
+                d["meta"] = {}
+            out.append(d)
+        return out
+
     # ------------------------------------------------------------------ #
     # maintenance
     # ------------------------------------------------------------------ #
@@ -1315,7 +1627,11 @@ class ScannerCache:
             "scan_runs": ("scan_runs",),
             "watchlist": ("watchlist",),
             "alerts": ("alerts",),
+            "bars_1m": ("bars_1m",),
             "bars_5m": ("bars_5m",),
+            "bars_15m": ("bars_15m",),
+            "bars_5s": ("bars_5s",),
+            "ticks": ("ticks",),
             "backtest": ("backtest_trades", "backtest_candidates", "backtest_runs"),
         }.get(scope, ())
         if not tables:

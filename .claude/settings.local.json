@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import ast; [ast.parse\\(open\\(f\\).read\\(\\)\\) for f in \\('iv_analyzer.py','cache.py','telegram_client.py'\\)]; print\\('OK'\\)\")",
+      "Bash(node --check static/trade_detail.js)",
+      "Bash(ls venv *)",
+      "Bash(which uvicorn *)",
+      "Bash(python -c \"import uvicorn; print\\(uvicorn.__version__\\)\")",
+      "Bash(python -c \"import uvicorn, fastapi; print\\('uvicorn', uvicorn.__version__, 'fastapi', fastapi.__version__\\)\")",
+      "Bash(netstat -ano)",
+      "Bash(CACHE_DB_PATH=\"C:/Users/marti/Desktop/IBKR scanner/cache.db\" python -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload)",
+      "Bash(echo \"started PID $!\")",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import scalper; print\\(sorted\\(scalper.__all__\\)\\)\")",
+      "Bash(python -c \"from app import app; print\\('app import ok'\\)\")",
+      "Bash(python -c \"from app import app; from scalper import PaperTrader, ScalperEngine; print\\('all imports ok'\\)\")",
+      "Bash(curl -s http://127.0.0.1:8000/api/scalper/state)",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/backtest/runs/15/trades\")",
+      "Bash(python -m backtest.whatif_run16)",
+      "Bash(node -e ' *)",
+      "Bash(python -c \"from app import app; from backtest import bt_scalper_replay; print\\('imports ok'\\)\")",
+      "Bash(python -m pytest backtest/tests/test_scalper_trend_continuation.py backtest/tests/test_scalper_structure_filter.py -x --tb=short)",
+      "Bash(python -m pytest backtest/tests/test_scalper_trend_continuation.py backtest/tests/test_scalper_structure_filter.py --tb=line)",
+      "Bash(python -m pytest backtest/tests/test_scalper_trend_continuation.py backtest/tests/test_scalper_structure_filter.py backtest/tests/test_scalper_replay.py --tb=line)",
+      "Bash(python -c \"from app import app; print\\('app imports ok'\\)\")",
+      "Bash(python -m pytest backtest/tests/test_scalper_manual_orders.py --tb=short)",
+      "Bash(python -m pytest backtest/tests/ --tb=line -q)"
+    ]
+  }
+}

@@ -16,7 +16,7 @@ Three engines run side-by-side on the same data:
 - **Intraday trigger engine** — watches every 5-minute bar of the current
   watchlist, fires Telegram alerts when confirmation gates clear.
 - **Backtest pipeline** — re-plays both engines against 2 years of cached
-  daily + 5-minute bars, producing per-profile win-rate / profit-factor
+  daily + 5-minute/5-second bars, producing per-profile win-rate / profit-factor
   stats that tell you whether a config change actually helps (see §9).
 
 Every candidate is scored on **six** weighted components:
@@ -556,6 +556,1175 @@ start the engine on boot and stop it cleanly on shutdown — not
 
 ---
 
+## 8b. SPY 5-second scalper — *Underlying-Led Pullback Engine*
+
+A second, fully independent live engine targets **intraday 0DTE/1DTE SPY
+options** by reading the SPY underlying tape rather than the option
+itself. The thesis is simple: SPY's 5-second OHLCV stream gives a
+much cleaner signal than any individual options contract (where bid/ask
+noise, theta drag, and thin OI muddy short-horizon price action). We
+detect a directional impulse on the underlying, wait for a controlled
+pullback, then fire on the resumption — and *only at fire time* pick
+the option contract used to express the trade.
+
+The scalper runs inside the same FastAPI process as the swing scanner
+and the intraday trigger engine, but it owns a **dedicated IBKR
+client_id** so reqId routing stays clean across all three.
+
+### Current scalper map
+
+The live scalper is now a multi-module SPY 0DTE engine. Each strategy
+can be enabled or disabled independently from `.env`.
+
+| Family | Strategy/profile | Timeframe | Purpose |
+|---|---|---:|---|
+| Legacy 5s | `impulse_pullback` | 5s + 5m bias | Directional impulse, controlled pullback, then continuation. |
+| Legacy 5s | `big_candle` | 5s | Relative range/volume impulse, then next-candle breakout confirmation. |
+| Legacy 5s | `breakout_retest` | 5s + 5m | 5m range break, retest of broken level, 5s reclaim/reject. |
+| Legacy 5s | `vwap_reclaim` / `vwap_reject` | 5s | Adverse VWAP pierce followed by reclaim/reject. |
+| Legacy 5s | `vwap_gain` / `vwap_loss` | 5s | Direct cross above or below session VWAP. |
+| Module 1 | `vwap_band_reversal` | closed 1m | Mean reversion from VWAP session bands. Best in balanced/range sessions. |
+| Module 2 | `vwap_trend_continuation` | 5m/15m macro + closed 1m trigger | Pullback continuation in a confirmed intraday trend. |
+| Module 3 | `vwap_trend_start` | macro lean + closed 1m trigger | Earlier trend-start entry after a fresh 1m EMA cross. |
+| Research | `tick_ml` | ticks + 5s/5m context | Offline ML backtest for +20/25/30 cent SPY moves. Not live execution yet. |
+
+The important regime model is:
+
+```text
+Range day: Module 1 fades VWAP-band extremes.
+Trend day: Module 2 buys calls / puts on pullbacks in the macro trend.
+Early transition: Module 3 catches the first clean pullback after a fresh EMA cross.
+Mixed signals: skip.
+No signal: no trade.
+```
+
+To run it, start the web app normally:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+With `SCALPER_ENABLED=true` and `SCALPER_AUTOSTART=true`, the scalper
+starts during FastAPI lifespan startup. With `SCALPER_TRADE_ENABLED=false`
+it only alerts and tracks signals. With `SCALPER_TRADE_ENABLED=true`, it
+can submit paper-account IBKR option orders.
+
+Live 1m strategies use **closed 1-minute candles**. By default the app
+uses IBKR's native `1 min` historical keep-up-to-date stream, with a
+periodic 1m backfill repair loop. If native 1m fails, it falls back to
+local 5s rollups, but native 1m is preferred because it should match the
+IBKR chart family more closely.
+
+### Pipeline
+
+```
+                ┌──────────────────────────────────────────┐
+                │  IBKR client_id = SCALPER_CLIENT_ID      │
+                │  (default IB_CLIENT_ID + 2)              │
+                └──────────────────────────────────────────┘
+                               │
+            reqTickByTickData(SPY, AllLast)         reqRealTimeBars(SPY, 5s, TRADES)
+                               │                                │
+                  ┌────────────┴────────────┐                   │
+                  ▼                         ▼                   ▼
+              session VWAP            tick callbacks     5s OHLCV deque
+              (RTH only)                                  → 1m rollup
+                                                          → 5m rollup
+                                       │
+                                       ▼
+                            ┌──────────────────────┐
+                            │   SignalEngine       │
+                            │   (long + short)     │
+                            └──────────┬───────────┘
+                                       │
+                                       ▼
+                            ┌──────────────────────┐
+                            │   RiskGate (alerts)  │
+                            └──────────┬───────────┘
+                                       │
+                       ┌───────────────┼───────────────┐
+                       ▼               ▼               ▼
+              atm_option_snapshot  Telegram alert  PaperTrader
+              (0/1 DTE ATM)        (HTML)          (entry / exits)
+```
+
+### Strategy (long side; short is the mirror)
+
+1. **Impulse**. On every closed 5s bar, compare `close` to the close
+   `SCALPER_IMPULSE_LOOKBACK_BARS` bars ago. If the move is at least
+   `SCALPER_IMPULSE_MIN_PCT` (default **0.20 % over 4 bars**, i.e. ~20 s),
+   we have an impulse leg. Record `leg_low` / `leg_high` from the
+   lookback window.
+2. **Pullback**. Watch each subsequent 5s bar's adverse extreme
+   (low for longs, high for shorts) and update the deepest retracement.
+   If the pullback breaks through the leg origin (`bar.low < leg_low`
+   for longs), the leg is invalidated — back to IDLE.
+3. **Arm**. The machine arms when the retracement falls inside the
+   `[SCALPER_PULLBACK_MIN_PCT, SCALPER_PULLBACK_MAX_PCT]` band of the
+   leg (default **25 – 45 %**), AND three macro filters agree:
+    * Price is on the impulse side of session **VWAP**.
+    * Last 5m close is on the impulse side of a 20-period **5m EMA**
+      (`SCALPER_BIAS_EMA_PERIOD`, set to 0 to disable).
+    * A recent closed-5m structure break agrees with the trade direction
+      (`SCALPER_STRUCTURE_FILTER_ENABLED`, default on).
+4. **Fire**. While ARMED, the next 5s bar that closes back in the
+   impulse direction (close > pullback extreme for longs, with
+   `close > open` confirming the bar) emits a `FireSignal`. If we sit
+   ARMED past `SCALPER_ARM_TIMEOUT_S` (default **60 s**) without
+   confirmation, the machine resets.
+5. **Cooldown**. After a fire we ignore the same direction for
+   `SCALPER_FIRE_COOLDOWN_S` (default **30 s**) to avoid spamming on a
+   single leg.
+
+Long and short machines run in parallel — a sustained chop session
+just leaves both in IDLE.
+
+### 5m structure filter
+
+The 5m structure filter blocks the 5s scalper unless the higher
+timeframe has already broken out. On every closed 5m candle it compares
+the close to the prior `SCALPER_STRUCTURE_LOOKBACK_BARS` high/low range:
+
+* close above the prior range high plus
+  `SCALPER_STRUCTURE_BREAK_BUFFER_PCT` creates a **LONG** bias;
+* close below the prior range low minus the buffer creates a **SHORT**
+  bias;
+* closes back inside the broken range clear the bias;
+* the bias also expires after `SCALPER_STRUCTURE_VALID_BARS` closed 5m
+  candles, unless set to `0`.
+
+When enabled, the 5s pullback machines can only arm and fire in the
+current 5m structure direction. Inside-range chop has no structure bias,
+so no new scalper trade is allowed.
+
+### Big-candle 5s continuation
+
+This module looks for a candle that is large relative to recent 5s
+activity, then waits for confirmation instead of entering inside the
+impulse candle.
+
+A big candle requires:
+
+* range at least `SCALPER_BIG_CANDLE_RANGE_MULT` times the average range
+  of the last `SCALPER_BIG_CANDLE_LOOKBACK_BARS` 5s candles;
+* volume at least `SCALPER_BIG_CANDLE_VOLUME_MULT` times the average
+  volume over that same lookback;
+* body ratio at least `SCALPER_BIG_CANDLE_BODY_MIN_RATIO`;
+* close near the candle high for longs, or near the low for shorts;
+* price on the right side of VWAP and the 5s EMA
+  (`SCALPER_BIG_CANDLE_EMA_PERIOD_5S`);
+* distance from VWAP no more than
+  the larger of `SCALPER_BIG_CANDLE_VWAP_ATR_MAX_MULT` times 5s ATR
+  and `SCALPER_BIG_CANDLE_VWAP_MIN_DISTANCE_PCT` of price.
+Live alerts also reject ATM option snapshots whose spread exceeds
+`MAX_OPTION_SPREAD_PCT`.
+
+After a qualifying green candle, the next 5s candle must close through
+the big candle high plus `SCALPER_BIG_CANDLE_BREAKOUT_BUFFER_TICKS`.
+Shorts mirror that through the low. The setup expires after
+`SCALPER_BIG_CANDLE_TIMEOUT_BARS`, defaulting to the next candle only.
+`SCALPER_BIG_CANDLE_REQUIRE_STRUCTURE` can require a matching 5m
+structure break, but it is off by default.
+
+### Breakout-retest continuation
+
+This module waits for the 5m structure filter to create a LONG or SHORT
+bias, then uses the broken 5m range boundary as the retest level.
+
+For a long setup, SPY must pull back into the broken high within
+`SCALPER_BREAKOUT_RETEST_TOLERANCE_PCT`, hold above the failure band
+`SCALPER_BREAKOUT_RETEST_FAIL_PCT`, and print a bullish 5s close back
+above the level. Shorts mirror that logic at the broken 5m low. The
+setup expires after `SCALPER_BREAKOUT_RETEST_TIMEOUT_S`.
+
+Breakout-retest signals still respect VWAP side and the 5m EMA bias.
+When several modules fire in the same direction on the same 5s bar,
+big-candle has top priority, followed by breakout-retest, VWAP gain/loss,
+VWAP 1m band reversal, VWAP reclaim, and impulse-pullback.
+
+### VWAP reclaim / reject
+
+This module is less structure-dependent and is meant to catch trend-day
+VWAP saves. For a long setup, SPY first needs to pierce below VWAP by at
+least `SCALPER_VWAP_RECLAIM_MIN_EXCURSION_PCT`, then reclaim VWAP by
+`SCALPER_VWAP_RECLAIM_BUFFER_PCT` on a bullish 5s candle. Shorts mirror
+that as a squeeze above VWAP followed by a bearish reject.
+
+The setup expires after `SCALPER_VWAP_RECLAIM_TIMEOUT_S`. By default it
+does not require an active 5m structure bias
+(`SCALPER_VWAP_RECLAIM_REQUIRE_STRUCTURE=false`), but it still respects
+the 5m EMA bias when that EMA is available.
+
+### VWAP gain
+
+This module is the direct long-side cross above VWAP. It fires when the
+prior 5s close was below VWAP by
+`SCALPER_VWAP_GAIN_MIN_PRIOR_DISTANCE_PCT`, then the current bullish 5s
+candle closes above VWAP by `SCALPER_VWAP_GAIN_BUFFER_PCT`.
+
+The cross candle also needs a real body
+(`SCALPER_VWAP_GAIN_MIN_BODY_RATIO`) so tiny doji crosses are ignored.
+`SCALPER_VWAP_GAIN_REQUIRE_STRUCTURE` can require matching 5m structure,
+but it is off by default.
+
+### VWAP loss
+
+This module is the direct short-side cross the user usually means by
+"losing VWAP." It fires when the prior 5s close was above VWAP by
+`SCALPER_VWAP_LOSS_MIN_PRIOR_DISTANCE_PCT`, then the current bearish 5s
+candle closes below VWAP by `SCALPER_VWAP_LOSS_BUFFER_PCT`.
+
+The cross candle also needs a real body
+(`SCALPER_VWAP_LOSS_MIN_BODY_RATIO`) so tiny doji crosses are ignored.
+`SCALPER_VWAP_LOSS_REQUIRE_STRUCTURE` can require matching 5m structure,
+but it is off by default.
+
+### VWAP 1m band reversal
+
+This module mirrors the TradingView **VWAP Session** idea on closed
+1-minute SPY candles. It is designed for the band-touch reversal setup
+shown on a 1-minute chart:
+
+* source is `HLC3 = (high + low + close) / 3`;
+* anchor is the current RTH session;
+* VWAP is volume-weighted from the session open;
+* band 1 is `VWAP +/- weighted standard deviation * multiplier`;
+* the default multiplier is `SCALPER_VWAP_BAND_REVERSAL_BAND_MULT=1.25`.
+
+For a long setup, the prior 1-minute close must stretch below the lower
+band, then the current 1-minute candle must reclaim that lower band with
+a strong bullish close. For a short setup, the prior close must stretch
+above the upper band, then the current candle must reject back below the
+upper band with a strong bearish close.
+
+The cross candle and market regime are filtered with:
+
+* `SCALPER_VWAP_BAND_REVERSAL_MIN_PRIOR_DISTANCE_CENTS` and
+  `SCALPER_VWAP_BAND_REVERSAL_MIN_PRIOR_DISTANCE_ATR_MULT` - require a real
+  stretch outside the band, defaulting to max(5 cents, 15% of 1m ATR);
+* `SCALPER_VWAP_BAND_REVERSAL_RECLAIM_BUFFER_CENTS` - require a real reclaim or
+  reject beyond the band, defaulting to 3 cents;
+* `SCALPER_MIN_REWARD_TO_VWAP_R` - require the move back to VWAP to offer
+  at least 0.8R of room before the signal is allowed;
+* `SCALPER_MIN_VWAP_BAND_WIDTH_POINTS` - reject compressed sessions where
+  the upper/lower VWAP bands are too close together;
+* `SCALPER_VWAP_BAND_REVERSAL_MIN_BODY_RATIO` - avoid tiny doji crosses;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_BODY_DIRECTION` - require bullish
+  body for longs and bearish body for shorts;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_STRONG_CLOSE` and
+  `SCALPER_VWAP_BAND_REVERSAL_MIN_CLOSE_LOCATION` - require longs to
+  close in the upper part of the candle and shorts in the lower part;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_TREND_FILTER` - enables the
+  strong-trend kill switch;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_VWAP_SLOPE_FILTER` - requires VWAP
+  slope to participate in the trend-day block;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_EMA_FILTER` plus
+  `SCALPER_VWAP_BAND_REVERSAL_EMA_SEPARATION_MIN_PCT` - uses EMA 9/21
+  only when the separation is meaningful, not as a standalone blocker;
+* `SCALPER_VWAP_BAND_REVERSAL_TREND_LOOKBACK_BARS` - requires recent closes
+  and lows/highs to confirm a clean trend against the reversal;
+* `SCALPER_VWAP_BAND_REVERSAL_REQUIRE_STRUCTURE` - optionally require a
+  matching 5m structure bias.
+
+The trend filter deliberately does **not** reject a long just because
+price is below VWAP and EMA 9 is below EMA 21. That condition is normal
+for lower-band mean reversion. A long is blocked only when the downtrend
+is confirmed by strongly negative VWAP slope, EMA 9 below EMA 21 with
+meaningful separation, recent closes below VWAP, and lower lows. Shorts
+mirror that logic with positive VWAP slope, EMA 9 above EMA 21, recent
+closes above VWAP, and higher highs.
+
+On live startup, the strategy can seed itself from IBKR historical
+1-minute RTH bars before listening to the live 1-minute rollup. This is
+controlled by `SCALPER_VWAP_BAND_REVERSAL_SEED_HISTORY=true` and
+`SCALPER_VWAP_BAND_REVERSAL_HISTORY_DURATION=1 D`. Seeding prevents the
+band from starting with only a few bars after an app restart, which is
+the usual reason it differs from TradingView.
+
+### Macro trend engine and Module 2
+
+The 1-minute scalper is split into three independent modules:
+
+| Module | Strategy | Best environment | Question it asks |
+|---|---|---|---|
+| Module 1 | `vwap_band_reversal` | balanced / range / mean-reversion sessions | Did SPY stretch outside a VWAP band and fail back inside? |
+| Module 2 | `vwap_trend_continuation` | clean intraday trend sessions | Is the trend intact, and did a pullback hold VWAP/EMA support or resistance? |
+| Module 3 | `vwap_trend_start` | early trend-transition sessions | Did a fresh 1m EMA cross start holding VWAP/EMA support before macro reaches full trend? |
+
+The macro engine exists so Module 2 does **not** decide the trend from
+the 1-minute chart alone. The engine uses higher-timeframe context for
+regime detection, then uses the 1-minute chart only for the entry
+trigger:
+
+| Timeframe | Role |
+|---|---|
+| 5m | Primary macro trend state: VWAP, VWAP slope, EMA stack, closes above/below VWAP, and recent structure. |
+| 15m | Optional confirmation layer. It must agree when `SCALPER_MACRO_TREND_USE_15M_CONFIRMATION=true`. |
+| 1m | Entry trigger only: pullback, candle quality, reclaim/reject, stop, and targets. |
+
+The macro engine consumes **closed 5-minute bars**. It also derives
+15-minute bars from groups of three closed 5-minute bars when native 15m
+bars are not passed separately. Like the 1m VWAP modules, the macro VWAP
+uses session HLC3:
+
+```text
+source = (high + low + close) / 3
+session_vwap = cumulative(source * volume) / cumulative(volume)
+```
+
+If a bar has no volume, the internal VWAP helper falls back to weight
+`1.0` so the indicator can still advance deterministically in tests or
+bad data snapshots.
+
+#### Macro classifications
+
+The detector returns one of three states:
+
+| State | Meaning | Trading impact |
+|---|---|---|
+| `BULL_TREND` | 5m context is cleanly bullish, and optional 15m confirmation agrees if enabled. | Module 2 may evaluate **long continuation** only. |
+| `BEAR_TREND` | 5m context is cleanly bearish, and optional 15m confirmation agrees if enabled. | Module 2 may evaluate **short continuation** only. |
+| `NEUTRAL` | Trend is not clean enough, indicators are not ready, score is below threshold, or 15m confirmation is missing. | Module 2 produces no trade. Module 1 can still work as the range engine. Module 3 may evaluate only if the macro score is already leaning enough in one direction. |
+
+If Module 2 is configured with
+`SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_MACRO_TREND=true` (default),
+then:
+
+```text
+macro BULL_TREND + valid 1m continuation trigger = Module 2 long
+macro BEAR_TREND + valid 1m continuation trigger = Module 2 short
+macro NEUTRAL = no Module 2 trade
+macro unavailable = no Module 2 trade
+```
+
+There is no separate "no-trade module". No signal simply means no trade.
+
+Module 3 uses the same macro score but does not require full
+`BULL_TREND` or `BEAR_TREND`. It exists for the moment just before a
+clean trend is formally confirmed. For a long start, macro must not be
+bearish, the score must be at least
+`SCALPER_VWAP_TREND_START_MIN_MACRO_SCORE`, and the 5m close must be
+above 5m VWAP when
+`SCALPER_VWAP_TREND_START_REQUIRE_5M_VWAP_SIDE=true`. Shorts mirror the
+same logic with a negative score and 5m close below VWAP.
+
+#### Macro score
+
+The macro detector uses a transparent score instead of one giant binary
+condition. Bullish evidence adds points; bearish evidence subtracts
+points.
+
+Bullish components:
+
+* `+1` when the latest 5m close is above 5m session VWAP.
+* `+1` when 5m EMA fast is above 5m EMA mid by at least the configured
+  minimum separation.
+* `+1` when 5m EMA mid is above 5m EMA slow by at least the configured
+  minimum separation.
+* `+1` when 5m VWAP slope is greater than the configured minimum slope.
+* `+1` when at least the required number of recent 5m closes are above
+  5m VWAP.
+* `+1` when recent 5m structure is bullish. This can come from a true
+  recent higher-high breakout or from a pullback that held the prior
+  range low and reclaimed above the prior range midpoint plus EMA9.
+* `+1` when optional 15m confirmation is bullish.
+
+Bearish components mirror the same logic:
+
+* `-1` when the latest 5m close is below 5m session VWAP.
+* `-1` when 5m EMA fast is below 5m EMA mid by at least the configured
+  minimum separation.
+* `-1` when 5m EMA mid is below 5m EMA slow by at least the configured
+  minimum separation.
+* `-1` when 5m VWAP slope is less than the negative configured minimum
+  slope.
+* `-1` when at least the required number of recent 5m closes are below
+  5m VWAP.
+* `-1` when recent 5m structure is bearish. This can come from a true
+  recent lower-low breakdown or from a pullback that held below the
+  prior range high and rejected below the prior range midpoint plus EMA9.
+* `-1` when optional 15m confirmation is bearish.
+
+The threshold is configurable:
+
+```text
+score >= SCALPER_MACRO_TREND_SCORE_THRESHOLD  -> BULL_TREND
+score <= -SCALPER_MACRO_TREND_SCORE_THRESHOLD -> BEAR_TREND
+otherwise                                     -> NEUTRAL
+```
+
+The default threshold is `5`. This means the detector needs several
+pieces of trend evidence to agree before it lets Module 2 trade.
+
+#### Structure model
+
+The structure code deliberately separates **breakouts** from **range
+holds**:
+
+| Field | Meaning |
+|---|---|
+| `higher_high` | Latest candle high broke above the prior lookback range high. |
+| `lower_low` | Latest candle low broke below the prior lookback range low. |
+| `held_prior_range_low` | Latest candle did not break the prior range low. This is a hold, not a true higher low. |
+| `held_prior_range_high` | Latest candle did not break the prior range high. This is a hold, not a true lower high. |
+| `recent_higher_high_detected` | Any candle inside the configured structure lookback made a higher-high breakout. |
+| `recent_lower_low_detected` | Any candle inside the configured structure lookback made a lower-low breakdown. |
+| `bullish_range_hold` | Pullback held the prior range low, closed above the prior range midpoint, and closed above EMA9. |
+| `bearish_range_hold` | Pullback held below the prior range high, closed below the prior range midpoint, and closed below EMA9. |
+| `structure_mode` | `breakout`, `range_hold`, or `neutral`. |
+
+This matters for Module 2. A trend-continuation entry often fires after a
+pullback, before price makes a fresh high or low. The signal candle does
+not need to be the breakout candle. Module 2 accepts either recent
+structure breakout inside the lookback window or a valid range-hold
+reclaim/reject context.
+
+#### 5m and 15m readiness
+
+The macro engine refuses to classify a clean trend too early:
+
+* It needs at least `SCALPER_MACRO_TREND_MIN_5M_SESSION_BARS` closed 5m
+  bars.
+* If 15m confirmation is enabled, it also needs at least
+  `SCALPER_MACRO_TREND_MIN_15M_SESSION_BARS` closed 15m bars.
+
+Before those counts are ready, the macro state remains `NEUTRAL` and the
+debug payload shows a rejection reason such as
+`insufficient_5m_session_bars` or `insufficient_15m_session_bars`.
+
+#### Module 2 long continuation
+
+Module 2 long is only allowed in `BULL_TREND`. After macro approval, the
+1m trigger must still prove the pullback held:
+
+1. The 1m module is enabled.
+2. The bar is inside the existing scalper trading window.
+3. At least `SCALPER_VWAP_TREND_CONTINUATION_MIN_SESSION_BARS` closed 1m
+   bars exist.
+4. Current 1m close is above 1m session VWAP.
+5. 1m VWAP slope is rising by at least the configured point threshold.
+6. 1m EMA fast is above 1m EMA slow by at least the configured point
+   separation.
+7. The required count of recent 1m closes are above VWAP.
+8. Recent 1m structure is bullish: either a higher-high breakout
+   occurred within the configured lookback, or the pullback held the
+   prior range low and reclaimed above the prior range midpoint plus
+   EMA fast.
+9. A recent pullback touched or came near VWAP, EMA fast, or EMA slow.
+10. The pullback did not close decisively below VWAP or EMA slow.
+11. Current candle is bullish.
+12. Body ratio is at least the configured minimum.
+13. Close location is strong, meaning the candle closes in the upper
+    part of its range.
+14. Current candle closes above EMA fast or above the prior candle high
+    by the reclaim buffer.
+15. Stop distance is inside the configured min/max range.
+
+Plain English: in a bullish macro trend, SPY must pull back into VWAP or
+EMA support without breaking the trend, then print a strong 1m bullish
+confirmation candle.
+
+#### Module 2 short continuation
+
+Module 2 short is the mirror image and is only allowed in `BEAR_TREND`:
+
+1. Current 1m close is below 1m session VWAP.
+2. 1m VWAP slope is falling by at least the configured point threshold.
+3. 1m EMA fast is below 1m EMA slow by at least the configured point
+   separation.
+4. The required count of recent 1m closes are below VWAP.
+5. Recent 1m structure is bearish: either a lower-low breakdown
+   occurred within the configured lookback, or the pullback held below
+   the prior range high and rejected below the prior range midpoint plus
+   EMA fast.
+6. A recent pullback touched or came near VWAP, EMA fast, or EMA slow.
+7. The pullback did not close decisively above VWAP or EMA slow.
+8. Current candle is bearish.
+9. Body ratio and close location pass.
+10. Current candle closes below EMA fast or below the prior candle low
+    by the reclaim/reject buffer.
+11. Stop distance is inside the configured min/max range.
+
+Plain English: in a bearish macro trend, SPY must pull back into VWAP or
+EMA resistance without breaking the trend, then print a strong 1m bearish
+confirmation candle.
+
+#### Module 3 trend start
+
+Module 3 is a separate early trend-start strategy. It does **not** change
+Module 2. It is more permissive on macro trend, but stricter about a
+fresh 1m EMA cross:
+
+* Long start: macro is not `BEAR_TREND`, macro score is above the start
+  threshold, 1m close is above VWAP, VWAP slope is not negative beyond
+  the configured threshold, EMA fast is above EMA slow with separation,
+  and a bullish EMA cross happened within the recent lookback.
+* Short start: macro is not `BULL_TREND`, macro score is below the
+  negative start threshold, 1m close is below VWAP, VWAP slope is not
+  positive beyond the configured threshold, EMA fast is below EMA slow
+  with separation, and a bearish EMA cross happened within the recent
+  lookback.
+
+After the fresh cross, price must pull back into the VWAP/EMA/band area
+without decisively breaking VWAP or EMA slow. The confirmation candle
+must have the configured body ratio, close location, and reclaim/reject
+buffer. Stops and targets use the same underlying-point R model as the
+other 1m modules, but Module 3 has its own stop buffer, min/max stop
+distance, fail-fast, and max-hold settings.
+
+#### Pullback logic
+
+For longs, the pullback detector looks back over recent closed 1m bars
+before the signal candle and checks whether price touched or came near:
+
+* 1m VWAP,
+* 1m EMA fast,
+* 1m EMA slow.
+
+It rejects the pullback if any candle closes more than
+`SCALPER_VWAP_TREND_CONTINUATION_MAX_BREAK_BEYOND_VWAP_POINTS` below
+VWAP or EMA slow. Shorts use the same logic above VWAP/EMA resistance.
+
+The debug payload records:
+
+* `pullback_detected`
+* `touched_vwap`
+* `touched_ema9`
+* `touched_ema21`
+* `near_vwap`
+* `near_ema21`
+* `invalid_pullback_break`
+* pullback swing low/high used for the stop
+
+Structure debug records the lookback range used by the decision:
+
+* `structure_lookback_bars`
+* `structure_prior_high`
+* `structure_prior_low`
+* `structure_prior_midpoint`
+* `latest_high`, `latest_low`, `latest_close`
+* `recent_higher_high_detected`, `recent_lower_low_detected`
+* `held_prior_range_low`, `held_prior_range_high`
+* `bullish_structure`, `bearish_structure`, `structure_mode`
+
+#### Stops, targets, and exits
+
+Module 2 builds the trade in SPY underlying points, then the shared
+scalper trader manages the selected 0DTE option.
+
+| Item | Long | Short |
+|---|---|---|
+| Entry | signal candle close | signal candle close |
+| Stop | `min(signal low, pullback swing low) - dynamic_buffer` | `max(signal high, pullback swing high) + dynamic_buffer` |
+| Dynamic buffer | `max(STOP_BUFFER_POINTS, STOP_BUFFER_ATR_MULT * ATR_1M)` | same |
+| Reject if risk too small | below `SCALPER_VWAP_TREND_CONTINUATION_MIN_STOP_DISTANCE_POINTS` | same |
+| Reject if risk too large | above `SCALPER_VWAP_TREND_CONTINUATION_MAX_STOP_DISTANCE_POINTS` | same |
+| Target 1 | entry + `1R` by default | entry - `1R` by default |
+| Target 2 | entry + `1.5R` by default | entry - `1.5R` by default |
+| Fail-fast | exit if price has not moved enough in favor after the configured seconds | same |
+| Max hold | force exit after configured seconds | same |
+
+`POINTS` means decimal SPY points. For example, `0.05` means five cents
+on SPY.
+
+Fail-fast is optional. Set `SCALPER_FAIL_FAST_SECONDS=0` or the
+module-specific fail-fast seconds to `0` to disable that early exit and
+let the trade rely on stop/target plus the hard time stop. The current
+paper-trading `.env` uses `0` for fail-fast, so the practical catch-all
+exit is the time stop.
+
+#### Module 2 anti-extension filters
+
+Module 2 also rejects technically valid continuation signals when the
+entry is too late in an already stretched trend:
+
+* Longs reject when `entry - 1m VWAP` is greater than
+  `max(MAX_DISTANCE_FROM_VWAP_POINTS, MAX_DISTANCE_FROM_VWAP_ATR_MULT *
+  ATR_1M)`. Shorts mirror the same rule below VWAP.
+* If the pullback only touched EMA9, and did not touch EMA21 or VWAP,
+  Module 2 can require a deeper pullback once distance from VWAP is more
+  than the configured ATR threshold.
+* The optional headroom filter rejects longs when recent upside headroom
+  is less than the configured R multiple, and rejects shorts when recent
+  downside headroom is too small.
+
+The debug payload records `distance_from_vwap_points`,
+`distance_from_vwap_atr`, `max_allowed_distance_from_vwap`,
+`ema9_only_pullback`, `headroom_r`, and `module2_trend_phase`
+(`NORMAL`, `MATURE`, or `EXTENDED`).
+
+#### Module resolution
+
+All 1m modules are evaluated on the same closed 1m bar. The resolver is
+intentionally simple:
+
+| Signals on the bar | Engine action |
+|---|---|---|
+| no module signal | no trade |
+| one module signal | use that signal if option/risk gates pass |
+| two or more same-direction signals | choose the higher regime-adjusted score |
+| any opposite-direction signals | skip and log `conflicting_modules` |
+
+Regime adjustment is only a tie-breaker when both modules produce valid
+same-direction signals:
+
+* In `NEUTRAL`, Module 1 receives a small preference and Module 2 gets a
+  small penalty. Module 3 receives a smaller neutral preference because
+  it is designed for early trend starts.
+* In `BULL_TREND`, Module 2 long continuation receives a boost.
+* In `BEAR_TREND`, Module 2 short continuation receives a boost.
+* Module 3 receives a smaller boost when it agrees with a confirmed macro
+  trend.
+* Module 1 signals that fight the macro trend receive a penalty.
+
+This score does **not** predict a win. It only chooses between already
+valid same-direction signals and improves logging/backtest analysis.
+
+#### Debug and UI
+
+The scalper chart exposes both regime layers:
+
+* macro trend pill: `BULL_TREND`, `BEAR_TREND`, or `NEUTRAL`;
+* 1m trend-continuation state: ready/not ready, VWAP, VWAP slope, EMA
+  values, ATR, and the last rejection reason.
+* the trend-reason panel, which explains the 5m close vs VWAP, 5m VWAP
+  slope, EMA stack, 5m closes above/below VWAP, 5m structure mode, 15m
+  confirmation, and the live 1m continuation state.
+
+Module 2 accepted/rejected debug includes:
+
+* `macro_trend`, `macro_trend_score`, and full `macro_debug`;
+* `vwap_1m`, `vwap_5m`, `vwap_15m`;
+* `vwap_slope` and `vwap_slope_5m`;
+* `ema9_1m`, `ema21_1m`, `ema9_5m`, `ema21_5m`, `ema50_5m`;
+* `atr_1m`, `body_ratio`, `close_location`;
+* pullback fields, structure fields, stop distance, target 1, target 2;
+* `rejection_reason` when blocked.
+
+The live scalper chart also shows open-position P&L near the graph from
+streaming option quotes. Manual chart controls can buy a selected
+near-ATM SPY call/put or sell contracts from the newest tracked open
+position. Manual positions are marked for P&L but skip automated
+strategy exits, so they should be closed manually from the UI or IBKR.
+
+Trade detail pages include 5s, 1m, 5m, 15m, and daily charts. The 1m
+chart is the relevant setup chart for Module 1/2/3 entries, while the 5s
+chart is the execution/exit detail. Hovering a trade-detail chart shows
+the candle OHLC plus ATR and RSI for the hovered bar when available.
+
+Common Module 2 rejection reasons:
+
+| Reason | Meaning |
+|---|---|
+| `macro_trend_unavailable` | Module 2 requires macro but no macro result was available. |
+| `macro_not_trending:NEUTRAL` | Macro score is not strong enough for trend continuation. |
+| `macro_not_bull:*` | A long was checked but macro was not `BULL_TREND`. |
+| `macro_not_bear:*` | A short was checked but macro was not `BEAR_TREND`. |
+| `insufficient_1m_session_bars` | The 1m module is still warming up. |
+| `vwap_slope_not_rising` / `vwap_slope_not_falling` | 1m VWAP slope does not confirm continuation. |
+| `ema9_not_cleanly_above_ema21` / `ema9_not_cleanly_below_ema21` | EMA separation is not meaningful enough. |
+| `no_pullback` | Price did not pull back into VWAP/EMA support or resistance. |
+| `body_ratio_too_small` | The confirmation candle body is too weak. |
+| `close_location_too_weak` | The confirmation candle did not close strongly enough. |
+| `stop_distance_too_small` / `stop_distance_too_large` | The underlying stop is outside the allowed risk envelope. |
+
+#### Macro and Module 2 configuration
+
+```bash
+# --- macro trend engine ---
+SCALPER_MACRO_TREND_ENABLED=true
+SCALPER_MACRO_TREND_USE_15M_CONFIRMATION=true
+SCALPER_MACRO_TREND_5M_FAST_EMA=9
+SCALPER_MACRO_TREND_5M_MID_EMA=21
+SCALPER_MACRO_TREND_5M_SLOW_EMA=50
+SCALPER_MACRO_TREND_15M_FAST_EMA=9
+SCALPER_MACRO_TREND_15M_SLOW_EMA=21
+SCALPER_MACRO_TREND_MIN_5M_SESSION_BARS=12
+SCALPER_MACRO_TREND_MIN_15M_SESSION_BARS=4
+SCALPER_MACRO_TREND_VWAP_SLOPE_LOOKBACK_BARS=4
+SCALPER_MACRO_TREND_MIN_VWAP_SLOPE_POINTS=0.03
+SCALPER_MACRO_TREND_MIN_EMA_SEPARATION_POINTS=0.03
+SCALPER_MACRO_TREND_REQUIRED_5M_CLOSES_ABOVE_BELOW_VWAP=3
+SCALPER_MACRO_TREND_5M_CLOSES_LOOKBACK=4
+SCALPER_MACRO_TREND_5M_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_MACRO_TREND_SCORE_THRESHOLD=5
+
+# --- Module 2: 1m VWAP/EMA trend continuation ---
+SCALPER_VWAP_TREND_CONTINUATION_ENABLED=true
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_MACRO_TREND=true
+SCALPER_VWAP_TREND_CONTINUATION_MIN_SESSION_BARS=15
+SCALPER_VWAP_TREND_CONTINUATION_FAST_EMA=9
+SCALPER_VWAP_TREND_CONTINUATION_SLOW_EMA=21
+SCALPER_VWAP_TREND_CONTINUATION_ATR_PERIOD_1M=14
+SCALPER_VWAP_TREND_CONTINUATION_VWAP_SLOPE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_CONTINUATION_MIN_VWAP_SLOPE_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_MIN_EMA_SEPARATION_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRED_CLOSES_ABOVE_BELOW_VWAP=3
+SCALPER_VWAP_TREND_CONTINUATION_CLOSES_LOOKBACK=4
+SCALPER_VWAP_TREND_CONTINUATION_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_LOOKBACK_BARS=5
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_TOLERANCE_POINTS=0.05
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_MAX_DISTANCE_FROM_VWAP_POINTS=0.40
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_MAX_DISTANCE_FROM_EMA21_POINTS=0.30
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_PULLBACK_TOUCH=true
+SCALPER_VWAP_TREND_CONTINUATION_MAX_BREAK_BEYOND_VWAP_POINTS=0.08
+SCALPER_VWAP_TREND_CONTINUATION_RECLAIM_BUFFER_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_MIN_BODY_RATIO=0.35
+SCALPER_VWAP_TREND_CONTINUATION_MIN_CLOSE_LOCATION=0.60
+SCALPER_VWAP_TREND_CONTINUATION_STOP_BUFFER_POINTS=0.05
+SCALPER_VWAP_TREND_CONTINUATION_STOP_BUFFER_ATR_MULT=0.10
+SCALPER_VWAP_TREND_CONTINUATION_MIN_STOP_DISTANCE_POINTS=0.08
+SCALPER_VWAP_TREND_CONTINUATION_MAX_STOP_DISTANCE_POINTS=0.35
+SCALPER_VWAP_TREND_CONTINUATION_TARGET1_R_MULT=1.0
+SCALPER_VWAP_TREND_CONTINUATION_TARGET2_R_MULT=1.5
+SCALPER_VWAP_TREND_CONTINUATION_FAIL_FAST_SECONDS=0
+SCALPER_VWAP_TREND_CONTINUATION_FAIL_FAST_MIN_R=0.25
+SCALPER_VWAP_TREND_CONTINUATION_MAX_HOLD_SECONDS=120
+SCALPER_VWAP_TREND_CONTINUATION_MAX_DISTANCE_FROM_VWAP_POINTS=1.25
+SCALPER_VWAP_TREND_CONTINUATION_MAX_DISTANCE_FROM_VWAP_ATR_MULT=6.0
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_DEEP_PULLBACK_WHEN_EXTENDED=true
+SCALPER_VWAP_TREND_CONTINUATION_SHALLOW_PULLBACK_MAX_VWAP_DISTANCE_ATR=4.0
+SCALPER_VWAP_TREND_CONTINUATION_USE_HEADROOM_FILTER=true
+SCALPER_VWAP_TREND_CONTINUATION_MIN_HEADROOM_R=0.80
+SCALPER_VWAP_TREND_CONTINUATION_HEADROOM_LOOKBACK_BARS=20
+
+# --- Module 3: early VWAP/EMA trend start ---
+SCALPER_VWAP_TREND_START_ENABLED=true
+SCALPER_VWAP_TREND_START_MIN_SESSION_BARS=15
+SCALPER_VWAP_TREND_START_FAST_EMA=9
+SCALPER_VWAP_TREND_START_SLOW_EMA=21
+SCALPER_VWAP_TREND_START_ATR_PERIOD_1M=14
+SCALPER_VWAP_TREND_START_BAND_MULT=1.0
+SCALPER_VWAP_TREND_START_MIN_MACRO_SCORE=3.0
+SCALPER_VWAP_TREND_START_REQUIRE_5M_VWAP_SIDE=true
+SCALPER_VWAP_TREND_START_CROSS_LOOKBACK_BARS=15
+SCALPER_VWAP_TREND_START_VWAP_SLOPE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_START_MIN_VWAP_SLOPE_POINTS=0.0
+SCALPER_VWAP_TREND_START_MIN_EMA_SEPARATION_POINTS=0.03
+SCALPER_VWAP_TREND_START_REQUIRED_CLOSES_ABOVE_BELOW_VWAP=2
+SCALPER_VWAP_TREND_START_CLOSES_LOOKBACK=4
+SCALPER_VWAP_TREND_START_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_START_PULLBACK_LOOKBACK_BARS=6
+SCALPER_VWAP_TREND_START_PULLBACK_TOLERANCE_POINTS=0.05
+SCALPER_VWAP_TREND_START_MAX_BREAK_BEYOND_VWAP_POINTS=0.08
+SCALPER_VWAP_TREND_START_RECLAIM_BUFFER_POINTS=0.03
+SCALPER_VWAP_TREND_START_MIN_BODY_RATIO=0.35
+SCALPER_VWAP_TREND_START_MIN_CLOSE_LOCATION=0.60
+SCALPER_VWAP_TREND_START_STOP_BUFFER_POINTS=0.05
+SCALPER_VWAP_TREND_START_STOP_BUFFER_ATR_MULT=0.0
+SCALPER_VWAP_TREND_START_USE_SUPPORT_STOP=true
+SCALPER_VWAP_TREND_START_MIN_STOP_DISTANCE_POINTS=0.08
+SCALPER_VWAP_TREND_START_MAX_STOP_DISTANCE_POINTS=0.45
+SCALPER_VWAP_TREND_START_TARGET1_R_MULT=1.0
+SCALPER_VWAP_TREND_START_TARGET2_R_MULT=1.5
+SCALPER_VWAP_TREND_START_FAIL_FAST_SECONDS=0
+SCALPER_VWAP_TREND_START_FAIL_FAST_MIN_R=0.25
+SCALPER_VWAP_TREND_START_MAX_HOLD_SECONDS=120
+```
+
+The important mental model:
+
+```text
+Range day: Module 1 fades VWAP-band extremes.
+Trend day: Module 2 buys or shorts pullbacks in the macro trend direction.
+Early transition: Module 3 catches the first pullback after a fresh 1m EMA cross.
+Mixed signals: skip.
+No signal: no trade.
+```
+
+### Time-of-day gate
+
+Outside RTH (09:30 – 16:00 ET) the bar gate refuses every bar and
+**resets both state machines** so a leg that started in pre-market
+can't bleed into the open. `SCALPER_SKIP_FIRST_N_MINUTES` /
+`SCALPER_SKIP_LAST_N_MINUTES` (default **5 / 5**) shave off the
+opening-auction whipsaw and the closing-cross drift. The VWAP 1m band
+indicator still builds from the full RTH session, including skipped
+minutes, but skipped minutes cannot emit trades.
+
+### Risk gate (alerts-only mode)
+
+Three caps protect against runaway alert spam:
+
+* `SCALPER_MAX_ALERTS_PER_DAY` — daily budget (default **30**).
+* `SCALPER_MAX_CONSECUTIVE_ALERTS` — N alerts in a row inside
+  `SCALPER_LOCKOUT_MINUTES` triggers a self-imposed cool-down.
+* `SCALPER_LOCKOUT_MINUTES` — duration of that lock-out (default
+  **15 min**).
+
+The session date rolls over on the ET trading date. A snapshot failure
+on the option chain does **not** consume an alert slot.
+
+### Contract picker (fire-time)
+
+When a fire is approved, we ask `IBKRClient.atm_option_snapshot` for an
+ATM 0DTE call (longs) or put (shorts), bounded by `dte_min=0,
+dte_max=SCALPER_DTE_MAX` (default **1**). The snapshot returns
+bid/ask/mid/IV/Δ/OI for the picked strike — those numbers ship in the
+Telegram alert so you can sanity-check liquidity before clicking the
+trade. Live fires are rejected when the selected contract fails the
+scalper option filters: spread, minimum volume, minimum open interest,
+and absolute delta range.
+
+### Telegram alert format
+
+```
+🟢 SPY scalper · LONG
+Strategy: breakout retest
+Trigger: SPY 542.18 @ 2026-04-25T10:34:50-04:00
+Leg: 541.61–542.30 → pullback 541.94
+VWAP: 541.83
+5m EMA: 541.50
+Contract: SPY 20260425 542.00C (DTE 0)
+Quote: bid 0.31 / ask 0.33 / mid 0.32
+Greeks/Liq: Δ 0.49 · IV 23% · spread 6.3% · OI 18432
+LONG pullback 35% of leg [541.61,542.30] confirmed @ 542.18
+```
+
+### Paper trader (PR3)
+
+When `SCALPER_TRADE_ENABLED=true`, the `PaperTrader` turns FIRE events
+into real (paper-account) IBKR option orders. Stops and targets are
+tracked **on the SPY underlying**, not the option premium — when the
+underlying breaches a level we close the option at market. This keeps
+exits intuitive for an underlying-led strategy. Entry sizing uses the
+option delta when available so risk can be capped before the order is
+sent.
+
+Lifecycle of one trade:
+
+| Phase | Logic |
+|---|---|
+| **Entry** | Size is risk-based when option delta is available, capped by `SCALPER_MAX_TRADE_CONTRACTS`; otherwise it falls back to `SCALPER_TRADE_QTY`. Limit order at the option mid. If unfilled after `SCALPER_ENTRY_REPRICE_SECONDS` (default **3 s**), cancel, refresh the quote, re-post at the new mid. Up to `SCALPER_MAX_REPRICE_ATTEMPTS` total (default **3**). |
+| **Stop v2 override** | VWAP-band trades use `max(SCALPER_STOP_BUFFER_CENTS, SCALPER_STOP_BUFFER_ATR_MULT * ATR_1M)` and reject stop distances outside `SCALPER_MIN_STOP_DISTANCE_POINTS` to `SCALPER_MAX_STOP_DISTANCE_POINTS`. |
+| **Stop** | Initial stop = structural pullback extreme ± `SCALPER_STOP_BUFFER_CENTS` (default **5¢**), clamped by the leg origin. **R** = `|trigger − stop|`. |
+| **Option hard stop** | If the option mark falls by `SCALPER_OPTION_HARD_STOP_PCT` from entry, close the remaining quantity even if the underlying stop has not printed. |
+| **Target 1** | At `trigger + R × SCALPER_TARGET1_R_MULT` (default **1R**) we trim half the size at market. Stop moves to **breakeven** and trailing engages. |
+| **Trailing stop** | Hybrid trail. The stop still uses recent `SCALPER_TRAIL_SWING_BARS` 5s swings, but it also locks profit by R milestones and can trail behind the best SPY print by a configurable R giveback. The final stop candidate only ratchets in our favor — it never loosens. |
+| **Time stop** | Force-close the remainder after `SCALPER_MAX_HOLD_SECONDS` (default **120 s**). This is the catch-all exit and is currently the preferred safety exit. |
+| **Fail-fast / runner** | Optional. If `SCALPER_FAIL_FAST_SECONDS > 0`, VWAP-band and 1m trend modules can exit early when price has not moved `SCALPER_FAIL_FAST_MIN_R` in favor. Set the seconds value to `0` to disable; the current `.env` does this. |
+| **Loss cooldown** | After failed VWAP-band reversals, same-direction trades are cooled down with `SCALPER_COOLDOWN_AFTER_LOSS_SECONDS`; repeated failures can lock that direction until VWAP is touched. |
+| **Daily P&L cap** | Realized P&L summed over the ET session date. Once it crosses `SCALPER_DAILY_LOSS_CAP_USD` (default **−$300**), new entries are blocked for the rest of the day. |
+| **Shutdown** | On engine stop / process exit, all open positions are closed at market so nothing is orphaned across restarts. |
+
+Pyramiding is disabled — only **one open position per direction** at a
+time. A long-side fire while we're already long is dropped. Manual UI
+orders are tracked for quote/P&L display, but they intentionally skip
+automated stop/target/time-stop handling and should be closed with the
+manual Sell button or directly in IBKR.
+
+### Configuration cheatsheet
+
+```bash
+# --- master switches ---
+SCALPER_ENABLED=true            # turn the feed on (boots the scalper at lifespan)
+SCALPER_AUTOSTART=true
+SCALPER_CLIENT_ID=44            # defaults to IB_CLIENT_ID + 2
+SCALPER_SYMBOL=SPY
+SCALPER_TRADE_ENABLED=false     # alerts-only until you flip this to true
+SCALPER_TRADE_QTY=1
+SCALPER_RISK_SIZING_ENABLED=true
+SCALPER_MAX_RISK_PER_TRADE_USD=15.0
+SCALPER_MAX_TRADE_CONTRACTS=3
+SCALPER_RISK_SIZING_FALLBACK_DELTA=0.60
+
+# --- signal engine (5s) ---
+SCALPER_IMPULSE_PULLBACK_ENABLED=true
+SCALPER_BREAKOUT_RETEST_ENABLED=true
+SCALPER_VWAP_RECLAIM_ENABLED=true
+SCALPER_VWAP_GAIN_ENABLED=true
+SCALPER_VWAP_LOSS_ENABLED=true
+SCALPER_VWAP_BAND_REVERSAL_ENABLED=true
+SCALPER_IMPULSE_MIN_PCT=0.0020         # 0.20%
+SCALPER_IMPULSE_LOOKBACK_BARS=4        # 4×5s = 20s
+SCALPER_PULLBACK_MIN_PCT=0.25
+SCALPER_PULLBACK_MAX_PCT=0.45
+SCALPER_ARM_TIMEOUT_S=60
+SCALPER_FIRE_COOLDOWN_S=30
+SCALPER_BIAS_EMA_PERIOD=20             # 5m EMA bias filter (0 disables)
+SCALPER_STRUCTURE_FILTER_ENABLED=true  # require recent 5m break
+SCALPER_STRUCTURE_LOOKBACK_BARS=6       # prior 30m range on 5m bars
+SCALPER_STRUCTURE_BREAK_BUFFER_PCT=0.0003
+SCALPER_STRUCTURE_VALID_BARS=6          # 0 keeps bias until failed/opposite break
+SCALPER_BREAKOUT_RETEST_TOLERANCE_PCT=0.0008
+SCALPER_BREAKOUT_RETEST_FAIL_PCT=0.0012
+SCALPER_BREAKOUT_RETEST_TIMEOUT_S=300
+SCALPER_VWAP_RECLAIM_MIN_EXCURSION_PCT=0.0004
+SCALPER_VWAP_RECLAIM_BUFFER_PCT=0.0001
+SCALPER_VWAP_RECLAIM_TIMEOUT_S=120
+SCALPER_VWAP_RECLAIM_REQUIRE_STRUCTURE=false
+SCALPER_VWAP_BAND_REVERSAL_BAND_MULT=1.25
+SCALPER_VWAP_BAND_REVERSAL_BUFFER_PCT=0.0
+SCALPER_VWAP_BAND_REVERSAL_RECLAIM_BUFFER_CENTS=0.03
+SCALPER_VWAP_BAND_REVERSAL_MIN_PRIOR_DISTANCE_PCT=0.0
+SCALPER_VWAP_BAND_REVERSAL_MIN_PRIOR_DISTANCE_CENTS=0.05
+SCALPER_VWAP_BAND_REVERSAL_MIN_PRIOR_DISTANCE_ATR_MULT=0.15
+SCALPER_VWAP_BAND_REVERSAL_ATR_PERIOD_1M=14
+SCALPER_VWAP_BAND_REVERSAL_MIN_BODY_RATIO=0.35
+SCALPER_VWAP_BAND_REVERSAL_MIN_SESSION_BARS=15
+SCALPER_MIN_REWARD_TO_VWAP_R=0.80
+SCALPER_MIN_VWAP_BAND_WIDTH_POINTS=0.25
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_BODY_DIRECTION=true
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_STRONG_CLOSE=true
+SCALPER_VWAP_BAND_REVERSAL_MIN_CLOSE_LOCATION=0.60
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_STRUCTURE=false
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_TREND_FILTER=true
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_VWAP_SLOPE_FILTER=true
+SCALPER_VWAP_BAND_REVERSAL_MAX_VWAP_SLOPE_PCT=0.03
+SCALPER_VWAP_BAND_REVERSAL_REQUIRE_EMA_FILTER=true
+SCALPER_VWAP_BAND_REVERSAL_FAST_EMA=9
+SCALPER_VWAP_BAND_REVERSAL_SLOW_EMA=21
+SCALPER_VWAP_BAND_REVERSAL_EMA_SEPARATION_MIN_PCT=0.0002
+SCALPER_VWAP_BAND_REVERSAL_TREND_LOOKBACK_BARS=3
+SCALPER_VWAP_BAND_REVERSAL_SEED_HISTORY=true
+SCALPER_VWAP_BAND_REVERSAL_HISTORY_DURATION=1 D
+
+# --- macro trend + Module 2 (1m VWAP/EMA continuation) ---
+SCALPER_MACRO_TREND_ENABLED=true
+SCALPER_MACRO_TREND_USE_15M_CONFIRMATION=true
+SCALPER_MACRO_TREND_5M_FAST_EMA=9
+SCALPER_MACRO_TREND_5M_MID_EMA=21
+SCALPER_MACRO_TREND_5M_SLOW_EMA=50
+SCALPER_MACRO_TREND_15M_FAST_EMA=9
+SCALPER_MACRO_TREND_15M_SLOW_EMA=21
+SCALPER_MACRO_TREND_MIN_5M_SESSION_BARS=12
+SCALPER_MACRO_TREND_MIN_15M_SESSION_BARS=4
+SCALPER_MACRO_TREND_VWAP_SLOPE_LOOKBACK_BARS=4
+SCALPER_MACRO_TREND_MIN_VWAP_SLOPE_POINTS=0.03
+SCALPER_MACRO_TREND_MIN_EMA_SEPARATION_POINTS=0.03
+SCALPER_MACRO_TREND_REQUIRED_5M_CLOSES_ABOVE_BELOW_VWAP=3
+SCALPER_MACRO_TREND_5M_CLOSES_LOOKBACK=4
+SCALPER_MACRO_TREND_5M_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_MACRO_TREND_SCORE_THRESHOLD=5
+SCALPER_VWAP_TREND_CONTINUATION_ENABLED=true
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_MACRO_TREND=true
+SCALPER_VWAP_TREND_CONTINUATION_MIN_SESSION_BARS=15
+SCALPER_VWAP_TREND_CONTINUATION_FAST_EMA=9
+SCALPER_VWAP_TREND_CONTINUATION_SLOW_EMA=21
+SCALPER_VWAP_TREND_CONTINUATION_ATR_PERIOD_1M=14
+SCALPER_VWAP_TREND_CONTINUATION_VWAP_SLOPE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_CONTINUATION_MIN_VWAP_SLOPE_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_MIN_EMA_SEPARATION_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRED_CLOSES_ABOVE_BELOW_VWAP=3
+SCALPER_VWAP_TREND_CONTINUATION_CLOSES_LOOKBACK=4
+SCALPER_VWAP_TREND_CONTINUATION_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_LOOKBACK_BARS=5
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_TOLERANCE_POINTS=0.05
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_MAX_DISTANCE_FROM_VWAP_POINTS=0.40
+SCALPER_VWAP_TREND_CONTINUATION_PULLBACK_MAX_DISTANCE_FROM_EMA21_POINTS=0.30
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_PULLBACK_TOUCH=true
+SCALPER_VWAP_TREND_CONTINUATION_MAX_BREAK_BEYOND_VWAP_POINTS=0.08
+SCALPER_VWAP_TREND_CONTINUATION_RECLAIM_BUFFER_POINTS=0.03
+SCALPER_VWAP_TREND_CONTINUATION_MIN_BODY_RATIO=0.35
+SCALPER_VWAP_TREND_CONTINUATION_MIN_CLOSE_LOCATION=0.60
+SCALPER_VWAP_TREND_CONTINUATION_STOP_BUFFER_POINTS=0.05
+SCALPER_VWAP_TREND_CONTINUATION_STOP_BUFFER_ATR_MULT=0.10
+SCALPER_VWAP_TREND_CONTINUATION_MIN_STOP_DISTANCE_POINTS=0.08
+SCALPER_VWAP_TREND_CONTINUATION_MAX_STOP_DISTANCE_POINTS=0.35
+SCALPER_VWAP_TREND_CONTINUATION_TARGET1_R_MULT=1.0
+SCALPER_VWAP_TREND_CONTINUATION_TARGET2_R_MULT=1.5
+SCALPER_VWAP_TREND_CONTINUATION_MAX_HOLD_SECONDS=120
+SCALPER_VWAP_TREND_CONTINUATION_FAIL_FAST_SECONDS=0
+SCALPER_VWAP_TREND_CONTINUATION_FAIL_FAST_MIN_R=0.25
+SCALPER_VWAP_TREND_CONTINUATION_MAX_DISTANCE_FROM_VWAP_POINTS=1.25
+SCALPER_VWAP_TREND_CONTINUATION_MAX_DISTANCE_FROM_VWAP_ATR_MULT=6.0
+SCALPER_VWAP_TREND_CONTINUATION_REQUIRE_DEEP_PULLBACK_WHEN_EXTENDED=true
+SCALPER_VWAP_TREND_CONTINUATION_SHALLOW_PULLBACK_MAX_VWAP_DISTANCE_ATR=4.0
+SCALPER_VWAP_TREND_CONTINUATION_USE_HEADROOM_FILTER=true
+SCALPER_VWAP_TREND_CONTINUATION_MIN_HEADROOM_R=0.80
+SCALPER_VWAP_TREND_CONTINUATION_HEADROOM_LOOKBACK_BARS=20
+
+# --- Module 3: early VWAP/EMA trend start ---
+SCALPER_VWAP_TREND_START_ENABLED=true
+SCALPER_VWAP_TREND_START_MIN_SESSION_BARS=15
+SCALPER_VWAP_TREND_START_FAST_EMA=9
+SCALPER_VWAP_TREND_START_SLOW_EMA=21
+SCALPER_VWAP_TREND_START_MIN_MACRO_SCORE=3.0
+SCALPER_VWAP_TREND_START_REQUIRE_5M_VWAP_SIDE=true
+SCALPER_VWAP_TREND_START_CROSS_LOOKBACK_BARS=15
+SCALPER_VWAP_TREND_START_STRUCTURE_LOOKBACK_BARS=4
+SCALPER_VWAP_TREND_START_PULLBACK_LOOKBACK_BARS=6
+SCALPER_VWAP_TREND_START_STOP_BUFFER_POINTS=0.05
+SCALPER_VWAP_TREND_START_STOP_BUFFER_ATR_MULT=0.10
+SCALPER_VWAP_TREND_START_MAX_HOLD_SECONDS=120
+SCALPER_VWAP_TREND_START_FAIL_FAST_SECONDS=0
+
+# --- canonical 1m chart bars ---
+SCALPER_NATIVE_1M_BARS_ENABLED=true
+SCALPER_NATIVE_1M_DURATION=1 D
+SCALPER_NATIVE_1M_USE_RTH=true
+SCALPER_1M_BACKFILL_ENABLED=true
+SCALPER_1M_BACKFILL_INTERVAL_SECONDS=20.0
+SCALPER_1M_BACKFILL_MAX_LOOKBACK_MINUTES=45
+SCALPER_RTH_ONLY=true
+SCALPER_SKIP_FIRST_N_MINUTES=5
+SCALPER_SKIP_LAST_N_MINUTES=5
+
+# --- risk caps (alerts) ---
+SCALPER_MAX_ALERTS_PER_DAY=30
+SCALPER_MAX_CONSECUTIVE_ALERTS=5
+SCALPER_LOCKOUT_MINUTES=15
+
+# --- contract picker ---
+SCALPER_DTE_TARGET=0
+SCALPER_DTE_MAX=1
+SCALPER_OPTION_MAX_SPREAD_PCT=8
+SCALPER_OPTION_MAX_SPREAD_CENTS=0.05
+SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS=0.01
+SCALPER_OPTION_MAX_FILL_WAIT_SECONDS=2
+SCALPER_OPTION_MAX_CHASE_CENTS=0.03
+SCALPER_REJECT_IF_UNDERLYING_MOVED_R_BEFORE_FILL=0.25
+SCALPER_OPTION_MIN_VOLUME=500
+SCALPER_OPTION_MIN_OPEN_INTEREST=1000
+SCALPER_OPTION_DELTA_MIN=0.40
+SCALPER_OPTION_DELTA_MAX=0.60
+
+# --- paper trader (PR3) ---
+SCALPER_ENTRY_REPRICE_SECONDS=3.0
+SCALPER_MAX_REPRICE_ATTEMPTS=3
+SCALPER_STOP_BUFFER_CENTS=0.05
+SCALPER_STOP_BUFFER_ATR_MULT=0.10
+SCALPER_MIN_STOP_DISTANCE_POINTS=0.08
+SCALPER_MAX_STOP_DISTANCE_POINTS=0.35
+SCALPER_TARGET1_R_MULT=1.0
+SCALPER_TARGET2_R_MULT=1.5
+SCALPER_USE_VWAP_AS_FINAL_TARGET=true
+SCALPER_OPTION_HARD_STOP_PCT=0.65
+SCALPER_TRAIL_SWING_BARS=6             # 30s trailing window
+SCALPER_TRAIL_R_LOCK_ENABLED=true
+SCALPER_TRAIL_LOCK_STEP1_TRIGGER_R=1.5 # once best move >= 1.5R, lock +0.5R
+SCALPER_TRAIL_LOCK_STEP1_STOP_R=0.5
+SCALPER_TRAIL_LOCK_STEP2_TRIGGER_R=2.0 # once best move >= 2.0R, lock +1.0R
+SCALPER_TRAIL_LOCK_STEP2_STOP_R=1.0
+SCALPER_TRAIL_CHANDELIER_ENABLED=true
+SCALPER_TRAIL_CHANDELIER_R_MULT=1.0    # trail best SPY print by 1R
+SCALPER_TRAIL_MIN_IMPROVEMENT_POINTS=0.01
+SCALPER_MAX_HOLD_SECONDS=120           # 2 min catch-all time stop
+SCALPER_FAIL_FAST_SECONDS=0            # 0 disables fail-fast
+SCALPER_FAIL_FAST_MIN_R=0.25
+SCALPER_COOLDOWN_AFTER_LOSS_SECONDS=180
+SCALPER_MAX_SAME_DIRECTION_LOSSES=2
+SCALPER_RESET_DIRECTION_LOCK_ON_VWAP_TOUCH=true
+SCALPER_DAILY_LOSS_CAP_USD=-300.0
+
+# Live 1m chart Fibonacci overlay
+SCALPER_FIB_ENABLED=true
+SCALPER_FIB_PRIMARY_TIMEFRAME=5m      # actionable 1m scalp context
+SCALPER_FIB_CONTEXT_TIMEFRAME=15m     # faded larger intraday context
+SCALPER_FIB_USE_PIVOTS=true
+SCALPER_FIB_PIVOT_LEFT_BARS=2
+SCALPER_FIB_PIVOT_RIGHT_BARS=2
+SCALPER_FIB_LOOKBACK_BARS=20
+SCALPER_FIB_MIN_SWING_POINTS=1.00
+SCALPER_FIB_MIN_SWING_ATR_MULT=2.5
+SCALPER_FIB_LEVELS=38.2,50,61.8,78.6
+SCALPER_FIB_SHOW_ANCHORS=false
+SCALPER_FIB_SHOW_23_6=false
+SCALPER_FIB_CONFLUENCE_ENABLED=true
+SCALPER_FIB_CONFLUENCE_TOLERANCE_POINTS=0.08
+SCALPER_FIB_CONFLUENCE_TOLERANCE_ATR_MULT=0.25
+SCALPER_FIB_SCORE_BONUS=1.0
+SCALPER_FIB_USE_MACRO_DIRECTION=true
+SCALPER_FIB_ALLOW_COUNTERTREND_IN_NEUTRAL=true
+SCALPER_FIB_INVALIDATE_IF_BREAKS_100=true
+SCALPER_FIB_MAX_SWING_AGE_BARS=12
+SCALPER_FIB_MAX_EXTENSION_BEYOND_ZERO_POINTS=0.50
+SCALPER_FIB_USE_PREVIOUS_SWING_FALLBACK=true
+SCALPER_FIB_ALWAYS_SHOW=true
+SCALPER_FIB_ALLOW_SESSION_RANGE_FALLBACK=true
+SCALPER_FIB_ALLOW_PREVIOUS_SESSION_FALLBACK=true
+SCALPER_FIB_ALLOW_LOOKBACK_RANGE_FALLBACK=true
+SCALPER_FIB_FALLBACK_MIN_RANGE_POINTS=0.50
+SCALPER_FIB_FALLBACK_LOOKBACK_BARS=80
+SCALPER_FIB_FALLBACK_MAX_AGE_BARS=80
+```
+
+The Fibonacci overlay on the live 1m scalper chart is chart context
+only. It does not create signals, change scores, submit orders, or
+modify stops/targets.
+
+The overlay draws two contexts:
+
+* `5m` primary fib: actionable scalping context, drawn brighter.
+* `15m` context fib: larger intraday structure, drawn faded.
+
+Swings are detected from confirmed pivots instead of the raw highest
+high / lowest low in the lookback window. A confirmed pivot low must
+have higher lows on both sides; a confirmed pivot high must have lower
+highs on both sides. The chart only draws the fib if the swing is large
+enough:
+
+```
+swing_size >= max(SCALPER_FIB_MIN_SWING_POINTS,
+                  SCALPER_FIB_MIN_SWING_ATR_MULT * ATR_source_timeframe)
+```
+
+When the macro engine is bullish, the fib selector prefers a recent
+low-to-high impulse. When bearish, it prefers a recent high-to-low
+impulse. In neutral regimes, the fib is shown as context only.
+
+If the newest swing is still waiting for pivot confirmation or no valid
+new swing exists, the chart can fall back to the most recent older valid
+confirmed swing. That fallback is labeled `PRIOR_FALLBACK` in the chart
+payload and is still only visual context.
+
+If no confirmed pivot swing is available, `SCALPER_FIB_ALWAYS_SHOW=true`
+keeps the live chart populated with logical chart-only fibs using this
+fallback ladder:
+
+1. `SESSION_RANGE`: current RTH session high/low.
+2. `PREVIOUS_SESSION`: prior RTH session high/low, if present in buffers.
+3. `LOOKBACK_RANGE`: high/low across the last fallback lookback bars.
+
+These range fallbacks are explicitly marked `confluence_eligible=false`.
+They keep useful levels visible, but they do not count as confirmed pivot
+confluence and should not be treated as trade signals.
+
+The confluence settings are documented for chart/debug use. In the
+current chart-only implementation, Fibonacci levels do not alter module
+scores or trade selection.
+
+### API surface
+
+```
+GET  /api/scalper/state         # feed + signal-machine + risk + trader summary
+GET  /api/scalper/alerts?limit  # rolling 200-deep alert ring (newest first)
+GET  /api/scalper/positions     # open + recently-closed paper positions w/ P&L
+GET  /api/scalper/chart         # live 1m chart bars + indicators + signals + fibs
+POST /api/scalper/manual-order  # manual UI buy/sell controls for tracked scalps
+```
+
+### What this scalper is *not*
+
+* Not one single strategy. It is a module family: 5s momentum/retest
+  modules, 1m mean reversion, 1m trend continuation, and 1m trend start.
+* Not a prediction engine. The score classifies regime and resolves
+  same-direction module ties; it is not a win-probability model.
+* Not stat-arb / market-making. There is no quoting and no resting
+  liquidity. Every automated entry is an active option order after a
+  confirmed underlying signal.
+* Not live-ready just because a backtest looks good. 0DTE option fills,
+  spread widening, quote freshness, and slippage remain the main live
+  risks.
+
+### Module layout
+
+```
+scalper/
+  __init__.py
+  feed.py        # SpyFeed + SessionVWAP + native 1m stream + 1m/5m rollups
+  signals.py     # SignalEngine (5s modules, 1m VWAP modules, macro trend)
+  risk.py        # RiskGate (daily / consecutive caps, lockout)
+  engine.py      # ScalperEngine (orchestrator + Telegram alerts)
+  trader.py      # PaperTrader (entry, exits, trailing, P&L cap)
+```
+
+Everything is wired into [`app.py`](app.py)'s `lifespan` so a `uvicorn`
+restart is a clean "stop everything → flush positions → reconnect →
+re-arm".
+
+---
+
 ## 9. Backtesting pipeline (Tier-3)
 
 A full historical **backtest harness** sits next to the live pipeline. It
@@ -579,12 +1748,21 @@ look-ahead bias.
   logic the live engine uses, via a pure `analyze_symbol_from_data`
   function and a `pure_evaluate` replica of the trigger state machine
   with `Clock` / `StateStore` / `AlertSink` abstractions.
+- The SPY scalper replay is separate from the swing replay. It uses
+  native 1m candles for Module 1/2/3 entries when available, native 5m
+  and 15m candles for macro context, and real 5s bars for execution and
+  exits. If native 1m/5m/15m data is missing, `--fetch-missing` can
+  request it from IBKR before replay.
 
 ### Data model (SQLite tables added to `cache.db`)
 
 | Table | What's stored |
 | ----- | ------------- |
+| `bars_1m` | Native historical 1-minute OHLCV for SPY closed-candle scalper entries. Used by Module 1/2/3 backtests and trade-detail setup charts. |
 | `bars_5m` | Historical 5-minute OHLCV for each `(symbol, date)` inside the signal window + the forward window. Keyed `(symbol, ts_utc)`. |
+| `bars_15m` | Native historical 15-minute OHLCV for macro confirmation when fetched. If missing, 15m macro bars can be derived from 5m data. |
+| `bars_5s` | Historical 5-second OHLCV for SPY scalper replay. Keyed `(symbol, ts_utc)` and fetched in small RTH chunks to respect IBKR pacing. |
+| `ticks` | Historical SPY tick streams for ML scalper research: Last trades, BidAsk quotes, and MidPoint ticks when IBKR provides them. Keyed by a deterministic tick hash and indexed by `(symbol, kind, ts_utc)`. |
 | `backtest_runs` | One row per run: label, date range, universe, effective config summary, status lifecycle (`queued → running → signal_walk_done → replay_running → replay_done` or `failed`), and a compact summary in `notes`. |
 | `backtest_candidates` | Top-N per side per day produced by the signal walk, with full `meta` blob (levels, trend label, S/R, profile, RSI, ATR, sector). |
 | `backtest_trades` | Simulated trades produced by the replay: entry/exit timestamps, entry/target/stop prices, exit reason, holding bars, and `pct_return`. |
@@ -622,7 +1800,222 @@ python -m backtest.bt_fetch_5m --run-id 3 --forward-days 30
 # Phase 4: drive pure_evaluate with a FrozenClock, simulate target / stop /
 # timestop exits on 5m bars, write backtest_trades
 python -m backtest.bt_replay --run-id 3 --forward-days 30
+
+# Scalper replay data: native 1m candles drive closed-candle entries,
+# native 5m/15m candles drive macro trend, and 5s bars drive exits.
+python -m backtest.bt_fetch_intraday --symbol SPY --timeframe 1m --start 2026-04-01 --end 2026-04-24
+python -m backtest.bt_fetch_intraday --symbol SPY --timeframe 15m --start 2026-04-01 --end 2026-04-24
+python -m backtest.bt_fetch_5m --symbol SPY --start 2026-04-01 --end 2026-04-24
+python -m backtest.bt_fetch_5s --symbol SPY --start 2026-04-01 --end 2026-04-24
+
+# Or let scalper replay fetch missing native 1m/5m/15m plus 5s bars first.
+python -m backtest.bt_scalper_replay --symbol SPY --start 2026-04-01 --end 2026-04-24 --fetch-missing
+
+# Tick ML research replay: fetch exact SPY Last/BidAsk/MidPoint ticks,
+# label future target/stop outcomes from the tick sequence, then train
+# and replay a walk-forward HistGradientBoostingClassifier.
+python -m backtest.bt_fetch_ticks --symbol SPY --start 2026-04-01 --end 2026-04-24
+python -m backtest.bt_tick_ml --symbol SPY --start 2026-04-01 --end 2026-04-24 --target-cents 0.25 --stop-cents 0.12 --hold 90
 ```
+
+### Tick ML scalper architecture
+
+The tick ML scalper is a **research/backtest strategy**, not a live
+paper-trading trigger yet. Its purpose is to answer a narrow question:
+
+> Given the tape state now, is SPY more likely to move +20/25/30 cents
+> or -20/25/30 cents before hitting a tight stop inside 30-120 seconds?
+
+It predicts the **SPY underlying**, then stores simulated trades as
+`kind='scalper_ml'` in `backtest_trades`. Options are not traded by this
+module yet; option P&L can be layered later by using quote snapshots
+after the underlying signal proves out.
+
+#### Data flow
+
+```
+IBKR historical ticks
+  ├─ TRADES    -> ticks(kind='last')
+  ├─ BID_ASK   -> ticks(kind='bidask')
+  └─ MIDPOINT  -> ticks(kind='midpoint')
+
+Cached context
+  ├─ bars_5s   -> short-term candle structure
+  └─ bars_5m   -> higher-timeframe regime
+
+bt_tick_ml
+  ├─ build past-only features at decision timestamps
+  ├─ label target/stop outcome from future quote ticks
+  ├─ train HistGradientBoostingClassifier with walk-forward splits
+  └─ replay predicted trades tick by tick
+```
+
+#### Labeling
+
+Each decision timestamp is evaluated against the exact future quote tick
+sequence. The entry price is the current SPY midprice.
+
+For a long label:
+
+```
+target = entry + target_cents
+stop   = entry - stop_cents
+LONG_WIN if target is touched before stop within max_hold_seconds
+```
+
+For a short label:
+
+```
+target = entry - target_cents
+stop   = entry + stop_cents
+SHORT_WIN if target is touched before stop within max_hold_seconds
+```
+
+If neither side wins cleanly, or both sides are ambiguous inside the
+same future window, the row is labeled `NO_TRADE`. This intentionally
+keeps the model conservative: it learns to fire only when one side has a
+cleaner path than the other.
+
+Config grid:
+
+| Parameter | Default / choices | Meaning |
+| --------- | ----------------- | ------- |
+| `SCALPER_TICK_ML_TARGET_CENTS` | `0.25` | Main target in SPY dollars. `0.25` means 25 cents. |
+| `SCALPER_TICK_ML_TARGET_GRID` | `0.20,0.25,0.30` | Research grid for target sensitivity. |
+| `SCALPER_TICK_ML_STOP_CENTS` | `0.12` | Main stop in SPY dollars. |
+| `SCALPER_TICK_ML_STOP_GRID` | `0.10,0.12,0.15,0.18` | Research grid for stop sensitivity. |
+| `SCALPER_TICK_ML_MAX_HOLD_SECONDS` | `90` | Main max hold. |
+| `SCALPER_TICK_ML_HOLD_GRID` | `30,60,90,120` | Research grid for holding window sensitivity. |
+
+#### Features
+
+All features are computed from information available **at or before**
+the decision timestamp.
+
+Tick/quote features:
+
+| Feature family | Examples |
+| -------------- | -------- |
+| Spread and book pressure | bid/ask spread, bid size vs ask size imbalance |
+| Midprice momentum | 1s, 3s, 5s, 10s, 30s midprice returns |
+| Tape activity | rolling tick counts, rolling trade volume |
+| Volume pressure | volume acceleration, cumulative volume delta |
+| Aggression proxy | buy/sell imbalance inferred from prints at bid/ask |
+| Volatility | 10s and 30s realized volatility |
+| Location | distance from recent tick high/low, distance from tick VWAP |
+| Event timing | time since last large trade |
+
+5-second bar features:
+
+| Feature family | Examples |
+| -------------- | -------- |
+| Candle momentum | recent 5s returns |
+| Candle quality | body/range ratio, upper/lower wick ratios |
+| Compression/expansion | rolling range z-score, rolling volatility |
+| Volume context | 5s volume z-score |
+| Local breakout location | distance from last 60-bar high/low |
+
+5-minute context features:
+
+| Feature family | Examples |
+| -------------- | -------- |
+| Trend regime | 20 EMA slope, trend direction |
+| Higher-timeframe location | distance from rolling support/resistance |
+| Candle context | previous 5m body/range and range |
+| Session timing | minutes since open, minutes to close, cyclic time-of-day |
+
+#### Model choice
+
+The first model is `sklearn.ensemble.HistGradientBoostingClassifier`.
+That choice is deliberate:
+
+| Choice | Reason |
+| ------ | ------ |
+| Gradient-boosted trees | Work well on tabular market microstructure features without needing deep-learning scale. |
+| Histogram implementation | Fast enough for many tick rows and repeated walk-forward experiments. |
+| Class probabilities | Needed for threshold + long/short edge filters. |
+| No sequence model first | Easier to audit for leakage and feature importance before trying LSTM/Transformer-style models. |
+
+The model predicts three classes: `LONG_WIN`, `SHORT_WIN`, `NO_TRADE`.
+
+#### Validation
+
+Only **time-based walk-forward validation** is allowed.
+
+The replay trains on the previous `SCALPER_TICK_ML_TRAIN_DAYS` sessions
+and predicts the next `SCALPER_TICK_ML_TEST_DAYS` sessions. It never uses
+random row splits because random splits would leak market regimes from
+the future into the training set.
+
+Leakage rules:
+
+| Rule | Implementation |
+| ---- | -------------- |
+| No future features | Feature columns are built from rolling/as-of tick and bar state only. |
+| Future only for labels | Future quote ticks are used only to decide target/stop outcome. |
+| Date-based splits | Training and test sets are selected by session date. |
+| No random shuffle | Rows remain in chronological order. |
+| Replay cooldown | After a simulated trade, no new trade is allowed until cooldown expires. |
+
+#### Replay / trade selection
+
+At each decision timestamp, the model can enter only if all filters pass:
+
+```
+max(prob_long, prob_short) >= min_probability_threshold
+abs(prob_long - prob_short) >= min_probability_edge
+spread <= max_spread
+inside allowed trading window
+not inside cooldown
+```
+
+Defaults:
+
+| Parameter | Default | Meaning |
+| --------- | ------- | ------- |
+| `SCALPER_TICK_ML_MIN_PROBABILITY_THRESHOLD` | `0.62` | Minimum confidence before any trade. |
+| `SCALPER_TICK_ML_MIN_PROBABILITY_EDGE` | `0.08` | Minimum separation between long and short probabilities. |
+| `SCALPER_TICK_ML_MAX_SPREAD` | `0.03` | Max SPY quote spread in dollars. |
+| `SCALPER_TICK_ML_DECISION_INTERVAL_SECONDS` | `5` | Evaluate every N seconds instead of every tick. |
+| `SCALPER_TICK_ML_COOLDOWN_SECONDS` | `30` | Cooldown after a simulated trade. |
+
+Execution assumptions:
+
+| Layer | Assumption |
+| ----- | ---------- |
+| Underlying signal | Entry and target/stop simulation use SPY midprice. |
+| Spread filter | Wide SPY quotes block entries. |
+| Slippage | Replay subtracts round-trip slippage from the underlying move. |
+| Commissions | Configured placeholder exists; currently reports underlying move net of slippage. |
+| Options | Not modeled yet. Future option replay should buy at ask and sell at bid unless better quote data is available. |
+
+#### Reports
+
+`bt_tick_ml` prints and persists a summary with:
+
+| Report | Meaning |
+| ------ | ------- |
+| `label_counts` | How many rows became `LONG_WIN`, `SHORT_WIN`, `NO_TRADE`. |
+| `win_rate` | Fraction of simulated ML trades with positive net move. |
+| `expectancy` | Average net SPY move per trade after slippage. |
+| `profit_factor` | Gross wins divided by gross losses. |
+| `max_drawdown` | Max cumulative drawdown in SPY dollars. |
+| `avg_hold_seconds` | Average simulated hold time. |
+| `trades_per_day` | Trade frequency by active session. |
+| `by_time_of_day` | Performance grouped in 30-minute buckets. |
+| `by_volatility_regime` | Performance grouped by low/mid/high 30s realized volatility. |
+| `comparison.existing_vwap_breakout_scalper` | Same-window summary of existing `kind='scalper'` trades, when present. |
+
+#### Promotion path to live paper trading
+
+The ML strategy should move to live paper trading only after these gates:
+
+1. Multiple date ranges show positive out-of-sample expectancy.
+2. Performance survives target/stop/hold grid changes.
+3. It beats or complements the existing VWAP/breakout scalper.
+4. Trade count is high enough to be meaningful but not spammy.
+5. Time-of-day and volatility-regime reports do not show one fragile pocket carrying all results.
+6. Option-level bid/ask execution assumptions are added before any live option order path.
 
 ### UI (Backtest tab)
 
@@ -674,6 +2067,9 @@ clicking into the UI.
   at 2026-03-04 18:45), the replay keeps only the earliest as-of date.
   That matches "you'd have entered once, on the day the setup first
   appeared" and prevents persistent setups from double-counting.
+- **Scalper replay isolation.** Re-running `bt_scalper_replay` clears
+  only `kind='scalper'` rows for its run, so it cannot erase a normal
+  candidate replay attached to the same `run_id`.
 
 ### Trend-classifier tuning
 
@@ -719,6 +2115,16 @@ GET  /api/backtest/runs/{id}/aggregates         # per-profile / per-side / per-k
   backtest under-counts the impact of time on losing trades and
   over-counts outsized target hits that would have happened after IV
   crush.
+- **Scalper 5s fidelity.** `bt_scalper_replay` uses real cached `bars_5s`
+  when available. Without that cache, it expands each cached 5m candle into
+  a deterministic 5s path (`open -> low/high -> high/low -> close`). That
+  fallback is useful for relative strategy tuning, but not a tick-accurate
+  fill model.
+- **Tick ML scalper.** `bt_tick_ml` uses cached Last/BidAsk/MidPoint ticks
+  and time-based walk-forward validation only. Labels are built from future
+  quote ticks, while features are computed from past ticks/bars only. It is
+  a research replay, not a live trigger, until out-of-sample reports justify
+  paper-trading integration.
 - **Neutral earnings.** Real earnings risk is invisible; expect live
   performance to differ for names with frequent catalysts.
 - **Survivorship.** `universe/sp100.py` is the *current* SP100. Names
@@ -728,7 +2134,9 @@ GET  /api/backtest/runs/{id}/aggregates         # per-profile / per-side / per-k
 
 See `backtest/` for the full module layout
 (`bt_fetch_daily.py`, `bt_signal_walk.py`, `bt_fetch_5m.py`,
-`bt_replay.py`, `bt_config.py`, `pure_triggers.py`, `clock.py`),
+`bt_fetch_5s.py`, `bt_fetch_ticks.py`, `bt_replay.py`,
+`bt_scalper_replay.py`, `bt_tick_ml.py`, `bt_config.py`,
+`pure_triggers.py`, `clock.py`),
 and `backtest/tests/` for the smoke tests that guarantee the pure
 scanner + pure trigger produce the same numbers as the live engines.
 
@@ -831,8 +2239,12 @@ backtest/
   bt_fetch_daily.py     # 2y daily bars + IV for SP100 + sector ETFs (resumable)
   bt_signal_walk.py     # walks trading dates, writes top-N candidates per side per day
   bt_fetch_5m.py        # 5m bars for each (symbol, as-of) + forward window (resumable)
+  bt_fetch_5s.py        # SPY 5s bars for scalper replay (RTH chunks, resumable)
+  bt_fetch_ticks.py     # SPY historical Last/BidAsk/MidPoint ticks for ML scalper research
   bt_replay.py          # pure trigger replay + target/stop/timestop simulation;
                         # idempotent, dedupes concurrent fires, per-profile summary
+  bt_scalper_replay.py  # SPY scalper replay over cached real 5s bars, with 5m fallback
+  bt_tick_ml.py         # tick-level ML labels, walk-forward training, replay, reports
   pure_triggers.py      # pure_evaluate + StateStore / AlertSink protocols
   tests/                # smoke tests for the pure pipeline
 main.py               # CLI entrypoint (+ --force-refresh / --cache-stats / --clear-cache)

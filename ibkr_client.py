@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Iterator, List, Optional, Tuple
 
 import pandas as pd
-from ib_async import IB, Option, Stock, util
+from ib_async import IB, LimitOrder, MarketOrder, Option, Stock, util
 
 log = logging.getLogger(__name__)
 
@@ -156,6 +156,100 @@ class IBKRClient:
     async def disconnect(self) -> None:
         if self.ib.isConnected():
             self.ib.disconnect()
+
+    # ------------------------------------------------------------------ #
+    # streaming subscriptions (used by the SPY scalper)
+    # ------------------------------------------------------------------ #
+    def subscribe_realtime_bars(
+        self,
+        contract,
+        *,
+        bar_size: int = 5,
+        what_to_show: str = "TRADES",
+        use_rth: bool = False,
+    ):
+        """Open a real-time-bars stream. Returns the live ``RealTimeBarList``;
+        attach handlers via ``.updateEvent += fn(bars, hasNewBar)``.
+
+        IBKR only supports ``bar_size=5`` for real-time bars; we expose the
+        argument anyway so callers can be explicit about intent.
+        """
+        return self.ib.reqRealTimeBars(contract, bar_size, what_to_show, use_rth)
+
+    def cancel_realtime_bars(self, bars) -> None:
+        try:
+            self.ib.cancelRealTimeBars(bars)
+        except Exception as e:  # noqa: BLE001
+            log.debug("cancelRealTimeBars failed: %s", e)
+
+    def subscribe_tick_by_tick(
+        self,
+        contract,
+        *,
+        tick_type: str = "AllLast",
+        number_of_ticks: int = 0,
+        ignore_size: bool = False,
+    ):
+        """Open a tick-by-tick stream. ``tick_type`` is one of ``"Last"``,
+        ``"AllLast"``, ``"BidAsk"``, ``"MidPoint"``. Returns the ``Ticker``;
+        attach handlers via ``.updateEvent += fn(ticker)`` and read fresh
+        ticks from ``ticker.tickByTicks``.
+        """
+        return self.ib.reqTickByTickData(
+            contract, tick_type, number_of_ticks, ignore_size
+        )
+
+    def cancel_tick_by_tick(self, contract, tick_type: str = "AllLast") -> None:
+        try:
+            self.ib.cancelTickByTickData(contract, tick_type)
+        except Exception as e:  # noqa: BLE001
+            log.debug("cancelTickByTickData failed: %s", e)
+
+    # ------------------------------------------------------------------ #
+    # orders (PR3 — paper-trading scalper)
+    # ------------------------------------------------------------------ #
+    def place_limit(
+        self,
+        contract,
+        action: str,                # "BUY" or "SELL"
+        quantity: int,
+        limit_price: float,
+        *,
+        tif: str = "DAY",
+        outside_rth: bool = False,
+    ):
+        """Place a limit order and return the live ``Trade`` object.
+        Caller subscribes to ``trade.statusEvent`` / ``trade.fillEvent``
+        for fills. Use :meth:`cancel_order` to cancel."""
+        order = LimitOrder(action, quantity, limit_price, tif=tif,
+                           outsideRth=outside_rth)
+        return self.ib.placeOrder(contract, order)
+
+    def place_market(
+        self,
+        contract,
+        action: str,
+        quantity: int,
+        *,
+        tif: str = "DAY",
+        outside_rth: bool = False,
+        open_close: Optional[str] = None,
+    ):
+        """``open_close``: IB ``O`` = open, ``C`` = close. Defaults unset so IB
+        legacy behaviour applies — for options exits always pass ``open_close='C'``
+        or a SELL becomes sell-to-open (short)."""
+        kw: dict = {"tif": tif, "outsideRth": outside_rth}
+        if open_close is not None:
+            kw["openClose"] = open_close
+        order = MarketOrder(action, quantity, **kw)
+        return self.ib.placeOrder(contract, order)
+
+    def cancel_order(self, trade_or_order) -> None:
+        try:
+            order = getattr(trade_or_order, "order", trade_or_order)
+            self.ib.cancelOrder(order)
+        except Exception as e:  # noqa: BLE001
+            log.debug("cancelOrder failed: %s", e)
 
     # ------------------------------------------------------------------ #
     # contracts
@@ -687,7 +781,9 @@ class IBKRClient:
         so multiple strikes can be quoted in parallel via
         ``asyncio.gather``.
         """
-        # Subscribe to market data (ask for OI + volume + IV via generic ticks).
+        # Subscribe to market data (ask for volume, OI, and IV via generic ticks).
+        # Contract-specific volume is read from the option ticker's own
+        # ``volume`` field, not generic ``callVolume``/``putVolume``.
         # 100 = Option Volume, 101 = Option Open Interest, 106 = Option IV.
         def _subscribe_and_wait(snapshot_mode: bool):
             return self.ib.reqMktData(
@@ -710,11 +806,25 @@ class IBKRClient:
                     return fv
             return None
 
+        def _pick_nonnegative(tkr, *names):
+            for n in names:
+                v = getattr(tkr, n, None)
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if fv >= 0 and not math.isnan(fv) and not math.isinf(fv):
+                    return fv
+            return None
+
         # Wait long enough for either live or delayed ticks to settle.
         # We want three things from IBKR before we stop listening:
         #   1. two-sided quote (bid + ask)
         #   2. IV / modelGreeks
         #   3. open interest (callOpenInterest / putOpenInterest)
+        #   4. exact contract volume (Ticker.volume / delayedVolume)
         # The OI tick in particular often arrives 1-2 seconds AFTER prices
         # and IV. If we exit too early, the liquidity-aware chooser
         # sees OI=None for every candidate strike and falls back to
@@ -764,10 +874,14 @@ class IBKRClient:
                                 oi_seen = True
                         except (TypeError, ValueError):
                             pass
+                    volume_seen = (
+                        _pick_nonnegative(ticker, "volume", "delayedVolume")
+                        is not None
+                    )
 
-                    # Stop as soon as we have IV AND OI, or we've
-                    # already waited past the grace window.
-                    if iv_seen and oi_seen:
+                    # Stop as soon as we have IV, OI, and exact contract
+                    # volume, or once the grace window has elapsed.
+                    if iv_seen and oi_seen and volume_seen:
                         break
                     if (
                         first_seen_at is not None
@@ -799,6 +913,7 @@ class IBKRClient:
             dump_attrs = (
                 "bid", "ask", "last", "close",
                 "delayedBid", "delayedAsk", "delayedLast", "delayedClose",
+                "delayedVolume",
                 "bidSize", "askSize", "lastSize",
                 "high", "low", "volume",
                 "impliedVolatility", "modelGreeks",
@@ -831,11 +946,12 @@ class IBKRClient:
             )
         else:
             log.debug(
-                "Option ticks for %s %s %s %s: bid=%s ask=%s last=%s iv=%s",
+                "Option ticks for %s %s %s %s: bid=%s ask=%s last=%s vol=%s iv=%s",
                 opt.symbol, expiry, strike, right,
                 _pick(ticker, "bid", "delayedBid"),
                 _pick(ticker, "ask", "delayedAsk"),
                 _pick(ticker, "last", "delayedLast"),
+                _pick_nonnegative(ticker, "volume", "delayedVolume"),
                 getattr(ticker, "impliedVolatility", None),
             )
 
@@ -850,13 +966,11 @@ class IBKRClient:
             spread_pct = (ask - bid) / mid
 
         oi = None
-        vol = None
         if right == "C":
             oi = getattr(ticker, "callOpenInterest", None)
-            vol = getattr(ticker, "callVolume", None)
         else:
             oi = getattr(ticker, "putOpenInterest", None)
-            vol = getattr(ticker, "putVolume", None)
+        vol = _pick_nonnegative(ticker, "volume", "delayedVolume")
 
         iv = None
         delta = None
@@ -878,6 +992,17 @@ class IBKRClient:
                 return None
             return f
 
+        def _clean_int(v):
+            if v is None:
+                return None
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            if math.isnan(f) or math.isinf(f) or f < 0:
+                return None
+            return int(f)
+
         return OptionSnapshot(
             symbol=opt.symbol,
             expiry=expiry,
@@ -891,7 +1016,7 @@ class IBKRClient:
             last=_clean(last),
             iv=_clean(iv),
             delta=_clean(delta),
-            volume=int(vol) if vol not in (None, -1) and not math.isnan(float(vol)) else None,
-            open_interest=int(oi) if oi not in (None, -1) and not math.isnan(float(oi)) else None,
+            volume=_clean_int(vol),
+            open_interest=_clean_int(oi),
             spread_pct=_clean(spread_pct),
         )

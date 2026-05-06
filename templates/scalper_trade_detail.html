@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scalper trade {{ position_id }}</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/scalper_trade_detail.css?v={{ css_ver }}" />
+</head>
+<body class="std-body" data-position-id="{{ position_id }}">
+  <header class="std-header">
+    <div class="std-nav">
+      <a href="/trading-calendar" class="btn ghost small">&larr; Calendar</a>
+      <a href="/" class="btn ghost small">Scanner</a>
+    </div>
+    <h1 class="std-title">Scalper trade <code id="stdTitleId">{{ position_id }}</code></h1>
+  </header>
+
+  <main class="std-main">
+    <div id="stdLoading" class="muted">Loading trade…</div>
+    <div id="stdError" class="std-err" hidden></div>
+    <div id="stdContent" hidden></div>
+  </main>
+
+  <script src="/static/scalper_trade_detail.js?v={{ js_ver }}"></script>
+</body>
+</html>

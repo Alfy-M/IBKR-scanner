@@ -1,0 +1,186 @@
+.tc-body {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 16px 20px 48px;
+}
+
+.tc-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+
+.tc-back {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.tc-brand h1 {
+  margin: 0 0 4px;
+  font-size: 1.35rem;
+  font-weight: 600;
+}
+
+.tc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.tc-title {
+  margin: 0;
+  flex: 1;
+  min-width: 160px;
+  font-size: 1.1rem;
+  font-family: "JetBrains Mono", monospace;
+}
+
+.tc-hint {
+  margin: 0 0 14px;
+}
+
+.tc-grid-wrap {
+  overflow-x: auto;
+}
+
+.tc-cal {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+}
+
+.tc-cal thead th {
+  padding: 8px 4px;
+  text-align: center;
+  color: #8f95a3;
+  font-weight: 500;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tc-cal td {
+  vertical-align: top;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 0;
+  height: 72px;
+  width: 14.28%;
+  background: rgba(15, 15, 18, 0.6);
+}
+
+.tc-cal td.tc-out {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.tc-cell-inner {
+  height: 100%;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.tc-cal td.tc-day .tc-cell-inner:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.tc-cal td.tc-has-data .tc-cell-inner:hover {
+  background: rgba(103, 232, 249, 0.08);
+}
+
+.tc-cal td.tc-selected .tc-cell-inner {
+  outline: 1px solid rgba(103, 232, 249, 0.55);
+  background: rgba(103, 232, 249, 0.1);
+}
+
+.tc-day-num {
+  font-weight: 600;
+  color: #e4e6eb;
+}
+
+.tc-day-num.tc-muted {
+  color: #5c6370;
+  font-weight: 400;
+}
+
+.tc-day-pnl {
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.tc-day-pnl.pos {
+  color: var(--ok, #34d399);
+}
+
+.tc-day-pnl.neg {
+  color: var(--put, #fb7185);
+}
+
+.tc-day-n {
+  font-size: 10px;
+  color: #8f95a3;
+}
+
+.tc-detail {
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tc-detail-title {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-family: "JetBrains Mono", monospace;
+}
+
+.tc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.tc-table th,
+.tc-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.tc-table th {
+  color: #8f95a3;
+  font-weight: 500;
+}
+
+.tc-table .right {
+  text-align: right;
+}
+
+.tc-table .mono {
+  font-family: "JetBrains Mono", monospace;
+}
+
+tr.tc-trade-row[data-trade-href] {
+  cursor: pointer;
+}
+
+tr.tc-trade-row[data-trade-href]:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+tr.tc-trade-row[data-trade-href]:focus-visible {
+  outline: 2px solid rgba(100, 160, 255, 0.5);
+  outline-offset: -2px;
+}
+
+.tc-empty-day {
+  padding: 16px;
+  color: #8f95a3;
+}
+
+.tc-loading {
+  padding: 24px;
+  color: #8f95a3;
+}

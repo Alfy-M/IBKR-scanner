@@ -5,7 +5,7 @@
   <title>Trade detail · loading…</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="stylesheet" href="/static/style.css" />
-  <link rel="stylesheet" href="/static/trade_detail.css" />
+  <link rel="stylesheet" href="/static/trade_detail.css?v={{ css_ver }}" />
   <!--
     Lightweight Charts is a purpose-built candlestick/series library from
     TradingView (~40kb gzipped). We prefer a CDN here because this page
@@ -73,6 +73,14 @@
           <div class="td-stat-label">Return</div>
           <div class="td-stat-value" id="tdReturn">—</div>
         </div>
+        <div class="td-stat">
+          <div class="td-stat-label">RSI(14)</div>
+          <div class="td-stat-value" id="tdRSI">—</div>
+        </div>
+        <div class="td-stat">
+          <div class="td-stat-label">ATR(14)</div>
+          <div class="td-stat-value" id="tdATR">—</div>
+        </div>
       </div>
 
       <hr class="td-hr" />
@@ -100,9 +108,13 @@
         <div class="td-chart-title">
           <span id="tdChartTitle">—</span>
           <span id="tdChartMeta" class="muted small"></span>
+          <span id="tdChartHover" class="td-chart-readout muted small"></span>
         </div>
         <div class="td-chart-tabs">
-          <button class="btn ghost small td-tab td-tab-active" data-tf="5m">5m intraday</button>
+          <button class="btn ghost small td-tab td-tab-active" data-tf="5s">5s detail</button>
+          <button class="btn ghost small td-tab" data-tf="1m">1m setup</button>
+          <button class="btn ghost small td-tab" data-tf="5m">5m intraday</button>
+          <button class="btn ghost small td-tab" data-tf="15m">15m macro</button>
           <button class="btn ghost small td-tab" data-tf="daily">Daily</button>
         </div>
       </div>
@@ -111,8 +123,14 @@
         <span class="td-legend-item"><span class="td-leg-sw td-leg-entry"></span> Entry</span>
         <span class="td-legend-item"><span class="td-leg-sw td-leg-stop"></span>  Stop</span>
         <span class="td-legend-item"><span class="td-leg-sw td-leg-target"></span> Target</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-vwap"></span>   VWAP</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-band"></span>   VWAP band</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-ema9"></span>   EMA 9</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-ema21"></span>  EMA 21</span>
         <span class="td-legend-item"><span class="td-leg-sw td-leg-fire"></span>   Fire</span>
         <span class="td-legend-item"><span class="td-leg-sw td-leg-exit"></span>   Exit</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-rsi"></span>    RSI(14)</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-atr"></span>    ATR(14)</span>
       </div>
     </section>
   </main>
@@ -120,6 +138,6 @@
   <script>
     window.TRADE_ID = {{ trade_id | tojson }};
   </script>
-  <script src="/static/trade_detail.js"></script>
+  <script src="/static/trade_detail.js?v={{ js_ver }}"></script>
 </body>
 </html>

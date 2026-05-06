@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +20,7 @@
       </div>
     </div>
     <div class="conn">
+      <a href="/trading-calendar" class="btn ghost small topbar-cal-link">Trading calendar</a>
       <span class="dot" id="connDot"></span>
       <span id="connText">IBKR {{ defaults.ib_host }}:{{ defaults.ib_port }}</span>
     </div>
@@ -190,6 +192,153 @@
     </div>
   </section>
 
+  <section class="triggers scalper-monitor" id="scalperPanel">
+    <div class="trig-head">
+      <div class="trig-title">
+        <span class="dot" id="scalpDot"></span>
+        <strong>SPY scalper</strong>
+        <small id="scalpSubtitle">checking</small>
+      </div>
+      <div class="trig-actions">
+        <button id="scalpTestOrderBtn" class="btn ghost small">Test order</button>
+        <button id="scalpRefreshBtn" class="btn ghost small">Refresh</button>
+      </div>
+    </div>
+
+    <div class="scalp-metrics" id="scalpMetrics">
+      <span class="pill"><span class="pdot"></span>Feed <b id="scalpMetricFeed">-</b></span>
+      <span class="pill"><span class="pdot"></span>SPY <b id="scalpMetricSpy">-</b></span>
+      <span class="pill"><span class="pdot"></span>VWAP <b id="scalpMetricVwap">-</b></span>
+      <span class="pill"><span class="pdot"></span>Open <b id="scalpMetricOpen">-</b></span>
+      <span class="pill"><span class="pdot"></span>P&L today <b id="scalpMetricPnl">-</b></span>
+    </div>
+
+    <div class="tabs scalp-tabs">
+      <button class="tab active" data-scalp-tab="overview">Overview</button>
+      <button class="tab" data-scalp-tab="open">Open <small id="scalpOpenCount">0</small></button>
+      <button class="tab" data-scalp-tab="closed">Closed <small id="scalpClosedCount">0</small></button>
+      <button class="tab" data-scalp-tab="alerts">Alerts <small id="scalpAlertsCount">0</small></button>
+    </div>
+
+    <div class="scalp-pane active" id="scalp-pane-overview">
+      <div class="trig-grid scalp-grid">
+        <div class="trig-block">
+          <h4>Signal state</h4>
+          <div id="scalpSignalState"></div>
+        </div>
+        <div class="trig-block">
+          <h4>Risk & trader</h4>
+          <div id="scalpRiskState"></div>
+          <div id="scalpTestOrderStatus" class="scalp-test-order"></div>
+        </div>
+      </div>
+      <div class="trig-block scalp-wide">
+        <h4>Strategies</h4>
+        <div id="scalpStrategies"></div>
+      </div>
+    </div>
+
+    <div class="scalp-pane" id="scalp-pane-open">
+      <div id="scalpOpenPositions"></div>
+    </div>
+    <div class="scalp-pane" id="scalp-pane-closed">
+      <div id="scalpClosedPositions"></div>
+    </div>
+    <div class="scalp-pane" id="scalp-pane-alerts">
+      <div id="scalpAlertsFeed" class="alerts-feed"></div>
+    </div>
+  </section>
+
+  <section class="scalper-live-chart" id="scalpChartPanel">
+    <div class="td-chart-wrap scalp-chart-wrap">
+      <div class="td-chart-head">
+        <div class="td-chart-title">
+          <span>SPY live 1m scalper chart</span>
+          <span id="scalpChartMeta" class="muted small">waiting for bars</span>
+          <span id="scalpChartOpenPnl" class="scalp-chart-open-pnl">Open P&L -</span>
+        </div>
+        <div class="td-chart-tabs">
+          <div class="scalp-manual-controls" aria-label="Manual scalper order controls">
+            <label class="scalp-manual-field">
+              Qty
+              <input id="scalpManualQty" type="number" min="1" step="1" value="1" title="Max qty for manual chart BUY is SCALPER_MANUAL_MAX_TRADE_CONTRACTS (default 10); signals use SCALPER_MAX_TRADE_CONTRACTS" />
+            </label>
+            <label class="scalp-manual-field" title="SPY points from entry to initial stop and to TP (symmetric). Blank = server default (SCALPER_MANUAL_DEFAULT_LEVEL_POINTS).">
+              SL/TP ±
+              <input id="scalpManualLevelPts" type="number" min="0.01" step="0.05" placeholder="auto" />
+            </label>
+            <select id="scalpManualSide" aria-label="Manual option side">
+              <option value="C">Call</option>
+              <option value="P">Put</option>
+            </select>
+            <label class="scalp-checkbox" title="When checked, the stop can tighten on 5s swing highs/lows after T1 (like auto signals).">
+              <input type="checkbox" id="scalpManualTrailSwings" class="scalp-checkbox-input" />
+              <span class="scalp-checkbox-text">Trail after TP</span>
+            </label>
+            <button id="scalpManualBuyBtn" class="btn ghost small td-tab scalp-buy-btn" title="Buy the selected SPY option">Buy</button>
+            <button id="scalpManualSellBtn" class="btn ghost small td-tab scalp-sell-btn" title="Sell contracts from the newest open scalper position">Sell</button>
+            <button type="button" id="scalpChartSetEntryBtn" class="btn ghost small" title="Then click the chart at the SPY limit-entry price">Entry</button>
+            <button type="button" id="scalpChartPlanSlBtn" class="btn ghost small" title="Then click the chart at the SPY stop-loss price for the pending limit">SL</button>
+            <button type="button" id="scalpChartPlanTpBtn" class="btn ghost small" title="Then click the chart at the SPY take-profit price for the pending limit">TP</button>
+            <button type="button" id="scalpChartPlaceLimitBtn" class="btn ghost small scalp-buy-btn" title="Place app-managed SPY limit trigger using chart entry/SL/TP">Place limit</button>
+            <button type="button" id="scalpChartClearOrderBtn" class="btn ghost small" title="Clear planned chart limit levels">Clear plan</button>
+            <button type="button" id="scalpChartCancelLimitsBtn" class="btn ghost small scalp-sell-btn" title="Cancel pending manual limit triggers">Cancel limits</button>
+            <span id="scalpManualOrderStatus" class="scalp-manual-status"></span>
+          </div>
+          <div class="scalp-level-controls muted small" aria-label="Underlying SL and TP from chart">
+            <label class="scalp-level-pos-label">
+              Levels for
+              <select id="scalpChartLevelPos"><option value="">— open trade —</option></select>
+            </label>
+            <label class="scalp-level-pos-label">
+              Contract
+              <select id="scalpChartLevelLeg"><option value="">All</option></select>
+            </label>
+            <button type="button" id="scalpChartSetSlBtn" class="btn ghost small" title="Then click the chart at the SPY stop price">Set SL</button>
+            <button type="button" id="scalpChartSetTpBtn" class="btn ghost small" title="Then click the chart at the SPY take-profit price">Set TP</button>
+            <label id="scalpChartTrailWrap" class="scalp-checkbox scalp-level-trail muted small" hidden title="5s swing trailing after TP for the selected contract, or all contracts when Contract=All">
+              <input type="checkbox" id="scalpChartTrailSwingsPos" class="scalp-checkbox-input" />
+              <span class="scalp-checkbox-text">Trail after TP</span>
+            </label>
+            <button type="button" id="scalpChartClearLevelBtn" class="btn ghost small" hidden>Cancel</button>
+            <span id="scalpChartLevelHint" class="scalp-level-hint"></span>
+          </div>
+          <button id="scalpChartRefreshBtn" class="btn ghost small td-tab">Refresh</button>
+        </div>
+      </div>
+      <div id="scalpChartTrend" class="scalp-chart-trend" aria-live="polite">
+        <span class="scalp-chart-trend-label">Macro trend</span>
+        <span class="scalp-chart-trend-pill neutral">waiting</span>
+        <span class="scalp-chart-trend-label">1m pressure</span>
+        <span class="scalp-chart-trend-pill neutral">waiting</span>
+        <span class="scalp-chart-trend-detail">Need closed 1m bars</span>
+      </div>
+      <div class="scalp-live-chart-area">
+        <aside id="scalpTrendReasons" class="scalp-trend-reasons" aria-live="polite">
+          <div class="scalp-trend-reasons-empty">Waiting for trend data</div>
+        </aside>
+        <div class="scalp-chart-plot">
+          <div id="scalpLiveChart" class="td-chart scalp-live-chart-box"></div>
+          <div id="scalpChartEmpty" class="scalp-chart-empty">
+            <strong>Waiting for closed 1m bars</strong>
+            <span>The chart will populate after the scalper receives or seeds SPY 1-minute candles.</span>
+          </div>
+        </div>
+      </div>
+      <div class="td-legend scalp-chart-legend">
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-vwap"></span>VWAP</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-band"></span>Band 1</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-ema9"></span>EMA 9</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-ema21"></span>EMA 21</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-fib"></span>Fib 5m / 15m</span>
+        <span class="td-legend-item"><span class="td-leg-sw td-leg-atr"></span>ATR(14)</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-adx"></span>ADX(14)</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-buy"></span>Buy signal</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-short"></span>Short signal</span>
+      </div>
+    </div>
+  </section>
+
   <section class="backtest" id="backtestPanel">
     <div class="bt-head">
       <div class="bt-title">
@@ -235,7 +384,29 @@
         <input id="btReplayTpOnly" type="checkbox" />
         <span>TP-only replay</span>
       </label>
+      <label class="control small bt-inline-check"
+             title="Fetch missing 5-minute bars from IBKR before replay.">
+        <input id="btAutoFetch5m" type="checkbox" checked />
+        <span>Fetch 5m</span>
+      </label>
       <button id="btReplayBtn" class="btn" disabled title="Select a run first">Run intraday replay</button>
+      <span class="bt-divider"></span>
+      <label class="control small bt-inline-check"
+             title="Fetch native SPY 1-minute closed candles before scalper replay.">
+        <input id="btScalperFetch1m" type="checkbox" checked />
+        <span>Fetch SPY 1m</span>
+      </label>
+      <label class="control small bt-inline-check"
+             title="Fetch native SPY 15-minute candles for macro confirmation.">
+        <input id="btScalperFetch15m" type="checkbox" checked />
+        <span>Fetch SPY 15m</span>
+      </label>
+      <label class="control small bt-inline-check"
+             title="Fetch SPY 5-second bars before scalper replay for exit simulation.">
+        <input id="btScalperFetch5s" type="checkbox" checked />
+        <span>Fetch SPY 5s</span>
+      </label>
+      <button id="btScalperReplayBtn" class="btn">Run SPY scalper replay</button>
     </div>
 
     <div class="bt-progress" id="btProgress" hidden>

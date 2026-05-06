@@ -170,7 +170,7 @@
 .td-chart-wrap {
   display: flex;
   flex-direction: column;
-  min-height: 520px;
+  min-height: 700px;
   border: 1px solid rgba(255,255,255,0.08);
   border-radius: 8px;
   background: #0f0f12;
@@ -187,6 +187,14 @@
 }
 .td-chart-title { font-size: 13px; font-weight: 600; letter-spacing: 0.3px; }
 .td-chart-title #tdChartMeta { margin-left: 8px; font-weight: 400; }
+.td-chart-readout {
+  display: inline-flex;
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255,255,255,0.12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .td-chart-tabs { display: flex; gap: 4px; }
 .td-tab {
   padding: 3px 10px !important;
@@ -200,7 +208,7 @@
 
 .td-chart {
   flex: 1 1 auto;
-  min-height: 480px;
+  min-height: 660px;
   width: 100%;
 }
 
@@ -223,8 +231,14 @@
 .td-leg-entry  { background: #8ab4ff; }
 .td-leg-stop   { background: #d96a78; height: 0; border-top: 2px dashed #d96a78; }
 .td-leg-target { background: #4ec97a; height: 0; border-top: 2px dashed #4ec97a; }
+.td-leg-vwap   { background: #e6d36f; }
+.td-leg-band   { background: #7ec3ff; height: 0; border-top: 2px dashed #7ec3ff; }
+.td-leg-ema9   { background: #c084fc; }
+.td-leg-ema21  { background: #fb7185; }
 .td-leg-fire   { background: #8ab4ff; height: 8px; width: 8px; border-radius: 50%; }
 .td-leg-exit   { background: #4ec97a; height: 8px; width: 8px; border-radius: 50%; }
+.td-leg-rsi    { background: #f5b342; }
+.td-leg-atr    { background: #7ecbff; }
 
 .td-win  { color: #4ec97a; }
 .td-loss { color: #d96a78; }

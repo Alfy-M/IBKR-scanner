@@ -31,7 +31,7 @@ import logging
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -50,6 +50,7 @@ log = logging.getLogger("bt_fetch_5m")
 # We use 20 trading days as a safe chunk; the math still covers a
 # full 30-day window in two calls at most.
 _MAX_CHUNK_CALENDAR_DAYS = 20
+ProgressCb = Optional[Callable[[int, int, str], None]]
 
 
 def _symbol_windows_from_candidates(
@@ -190,33 +191,34 @@ async def _request_5m(
     return df.set_index("date").sort_index()
 
 
-async def _run(
-    run_id: int,
-    forward_days: int,
-    concurrency: int,
-    only_symbols: Optional[Set[str]] = None,
-) -> None:
-    cfg = ScannerConfig()
-    cache = ScannerCache()
+async def fetch_5m_windows(
+    windows: Dict[str, Tuple[date, date]],
+    *,
+    cache: Optional[ScannerCache] = None,
+    cfg: Optional[ScannerConfig] = None,
+    concurrency: int = 4,
+    progress_cb: ProgressCb = None,
+    client_id_offset: int = 20,
+) -> Dict[str, Any]:
+    """Fetch arbitrary symbol date windows into ``bars_5m``."""
+    cfg = cfg or ScannerConfig()
+    cache = cache or ScannerCache()
+    windows = {str(s).upper(): w for s, w in windows.items()}
     client = IBKRClient(
         host=cfg.ib_host,
         port=cfg.ib_port,
         # Use a distinct client id so this doesn't collide with a live
         # scanner or trigger engine if one is already connected.
-        client_id=cfg.ib_client_id + 20,
+        client_id=cfg.ib_client_id + client_id_offset,
         market_data_type=cfg.market_data_type,
     )
     sem = asyncio.Semaphore(concurrency)
 
-    windows = _symbol_windows_from_candidates(cache, run_id, forward_days)
-    if only_symbols:
-        windows = {s: w for s, w in windows.items() if s in only_symbols}
     if not windows:
-        log.warning("no candidates found for run_id=%s", run_id)
-        return
+        log.warning("bt_fetch_5m: no symbol windows to fetch")
+        return {"symbols": 0, "bars_new": 0, "chunks": 0, "errors": {}}
     total = len(windows)
-    log.info("bt_fetch_5m: run=%s symbols=%d forward=%d concurrency=%d",
-             run_id, total, forward_days, concurrency)
+    log.info("bt_fetch_5m: symbols=%d concurrency=%d", total, concurrency)
 
     await client.connect()
     try:
@@ -265,6 +267,15 @@ async def _run(
                 res = await coro
                 state["done"] += 1
                 state["total_new"] += res["bars_new"]
+                if progress_cb is not None:
+                    try:
+                        progress_cb(
+                            state["done"],
+                            total,
+                            f"{res['symbol']} 5m bars",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 if res["error"]:
                     log.warning("[%3d/%3d] %-8s ERROR: %s",
                                 state["done"], total, res["symbol"], res["error"])
@@ -278,13 +289,101 @@ async def _run(
                 await hb_task
 
         log.info("done. total_new_bars=%d", state["total_new"])
+        errors = {
+            str(t.result()["symbol"]): t.result()["error"]
+            for t in tasks
+            if t.done() and not t.cancelled() and t.result().get("error")
+        }
+        chunks = sum(
+            int(t.result().get("chunks") or 0)
+            for t in tasks
+            if t.done() and not t.cancelled()
+        )
+        return {
+            "symbols": total,
+            "bars_new": int(state["total_new"]),
+            "chunks": int(chunks),
+            "errors": errors,
+        }
     finally:
         await client.disconnect()
 
 
+async def fetch_5m_for_run(
+    run_id: int,
+    *,
+    forward_days: int = 30,
+    concurrency: int = 4,
+    only_symbols: Optional[Set[str]] = None,
+    cache: Optional[ScannerCache] = None,
+    cfg: Optional[ScannerConfig] = None,
+    progress_cb: ProgressCb = None,
+) -> Dict[str, Any]:
+    """Fetch the 5m windows required by a candidate backtest run."""
+    cache = cache or ScannerCache()
+    windows = _symbol_windows_from_candidates(cache, run_id, forward_days)
+    if only_symbols:
+        only = {s.upper() for s in only_symbols}
+        windows = {s: w for s, w in windows.items() if s in only}
+    if not windows:
+        log.warning("no candidates found for run_id=%s", run_id)
+        return {"symbols": 0, "bars_new": 0, "chunks": 0, "errors": {}}
+    log.info("bt_fetch_5m: run=%s symbols=%d forward=%d concurrency=%d",
+             run_id, len(windows), forward_days, concurrency)
+    return await fetch_5m_windows(
+        windows,
+        cache=cache,
+        cfg=cfg,
+        concurrency=concurrency,
+        progress_cb=progress_cb,
+        client_id_offset=20,
+    )
+
+
+async def fetch_5m_range(
+    *,
+    symbol: str,
+    start: date,
+    end: date,
+    concurrency: int = 1,
+    cache: Optional[ScannerCache] = None,
+    cfg: Optional[ScannerConfig] = None,
+    progress_cb: ProgressCb = None,
+) -> Dict[str, Any]:
+    """Fetch 5m bars for one symbol/date range."""
+    if end < start:
+        raise ValueError("end must be >= start")
+    return await fetch_5m_windows(
+        {symbol.upper(): (start, end)},
+        cache=cache,
+        cfg=cfg,
+        concurrency=concurrency,
+        progress_cb=progress_cb,
+        client_id_offset=21,
+    )
+
+
+async def _run(
+    run_id: int,
+    forward_days: int,
+    concurrency: int,
+    only_symbols: Optional[Set[str]] = None,
+) -> None:
+    await fetch_5m_for_run(
+        run_id,
+        forward_days=forward_days,
+        concurrency=concurrency,
+        only_symbols=only_symbols,
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--run-id", type=int, required=True)
+    p.add_argument("--run-id", type=int, default=None)
+    p.add_argument("--symbol", default=None,
+                   help="Fetch one symbol directly; requires --start and --end.")
+    p.add_argument("--start", default=None, help="YYYY-MM-DD for --symbol mode.")
+    p.add_argument("--end", default=None, help="YYYY-MM-DD for --symbol mode.")
     p.add_argument("--forward-days", type=int, default=30,
                    help="Trading days forward of each as_of_date to fetch. Default 30.")
     p.add_argument("--concurrency", type=int, default=4,
@@ -305,12 +404,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         logging.getLogger("ib_async").setLevel(logging.INFO)
 
     only = set(s.upper() for s in args.symbols) if args.symbols else None
-    asyncio.run(_run(
-        run_id=args.run_id,
-        forward_days=args.forward_days,
-        concurrency=args.concurrency,
-        only_symbols=only,
-    ))
+    if args.symbol:
+        if not args.start or not args.end:
+            raise SystemExit("--symbol mode requires --start and --end")
+        asyncio.run(fetch_5m_range(
+            symbol=args.symbol,
+            start=date.fromisoformat(args.start),
+            end=date.fromisoformat(args.end),
+            concurrency=1,
+        ))
+    else:
+        if args.run_id is None:
+            raise SystemExit("either --run-id or --symbol/--start/--end is required")
+        asyncio.run(_run(
+            run_id=args.run_id,
+            forward_days=args.forward_days,
+            concurrency=args.concurrency,
+            only_symbols=only,
+        ))
     return 0
 
 

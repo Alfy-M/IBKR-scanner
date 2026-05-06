@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scalper trading calendar</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/trading_calendar.css?v={{ css_ver }}" />
+</head>
+<body class="tc-body">
+  <header class="tc-header">
+    <a href="/" class="btn ghost small tc-back">&larr; Scanner</a>
+    <div class="tc-brand">
+      <h1>Scalper trading calendar</h1>
+      <p class="muted small">Closed SPY scalper trades (persisted). Click a day for the list.</p>
+    </div>
+  </header>
+
+  <div class="tc-toolbar">
+    <button type="button" id="tcPrev" class="btn ghost small" title="Previous month">&larr;</button>
+    <h2 id="tcTitle" class="tc-title">—</h2>
+    <button type="button" id="tcNext" class="btn ghost small" title="Next month">&rarr;</button>
+    <button type="button" id="tcToday" class="btn ghost small">Today</button>
+  </div>
+
+  <p id="tcPersistHint" class="tc-hint muted small"></p>
+
+  <div id="tcGridWrap" class="tc-grid-wrap" aria-live="polite"></div>
+
+  <section class="tc-detail" id="tcDetail" hidden>
+    <h3 id="tcDetailTitle" class="tc-detail-title">—</h3>
+    <div id="tcDetailBody" class="tc-detail-body"></div>
+  </section>
+
+  <script src="/static/trading_calendar.js?v={{ js_ver }}"></script>
+</body>
+</html>

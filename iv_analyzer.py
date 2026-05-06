@@ -45,7 +45,10 @@ def _iv_rank(current: float, window: pd.Series) -> Optional[float]:
         return None
     mn, mx = float(window.min()), float(window.max())
     if mx <= mn:
-        return None
+        # Flat-IV window: no spread to rank against. Return neutral 50
+        # rather than None so downstream gates keyed on IV rank don't
+        # silently skip the name.
+        return 50.0
     return float((current - mn) / (mx - mn) * 100.0)
 
 
