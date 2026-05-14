@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -162,6 +163,7 @@ class ManualLimitOrder:
     entry_underlying_price: float
     underlying_stop: float
     underlying_target1: float
+    strike_override: Optional[float] = None
     trail_sl: bool = False
     status: str = "PENDING"
     reason: Optional[str] = None
@@ -179,6 +181,7 @@ class ManualLimitOrder:
             "entry_underlying_price": self.entry_underlying_price,
             "underlying_stop": self.underlying_stop,
             "underlying_target1": self.underlying_target1,
+            "strike_override": self.strike_override,
             "trail_sl": self.trail_sl,
             "status": self.status,
             "reason": self.reason,
@@ -473,6 +476,15 @@ class ScalperEngine:
         self._started = False
         self._chart_fib_role_state: dict[str, _ChartFibRoleState] = {}
         self._pending_manual_limits: dict[str, ManualLimitOrder] = {}
+        self._volume_profile_bins: dict[float, float] = {}
+        self._volume_profile_session_date: Optional[Any] = None
+        self._volume_profile_scope = "rth"
+        self._volume_profile_seeded_session_date: Optional[Any] = None
+        self._volume_profile_seeded_scope: Optional[str] = None
+        self._volume_profile_bar_keys: set[str] = set()
+        self._volume_profile_tick_count = 0
+        self._volume_profile_source = "empty"
+        self._volume_profile_last_update_ts: Optional[datetime] = None
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -488,6 +500,9 @@ class ScalperEngine:
         await self._ensure_stock_qualified()
         await self._seed_vwap_band_history()
         self._seed_chart_from_feed()
+        self._seed_volume_profile_from_bars()
+        if getattr(self.cfg, "scalper_volume_profile_enabled", True):
+            self.feed.on_tick(self._on_tick)
         self._started = True
         if self.cfg.scalper_option_prewarm_enabled:
             self._option_prewarm_task = asyncio.create_task(
@@ -510,6 +525,34 @@ class ScalperEngine:
     def _on_bar_5s(self, bar: Bar) -> None:
         self.signals.on_bar_5s(bar, self.feed.vwap.value)
         self._check_pending_manual_limits(bar)
+
+    def _on_tick(self, price: float, size: float, now_et: datetime) -> None:
+        if not getattr(self.cfg, "scalper_volume_profile_enabled", True):
+            return
+        try:
+            p = float(price)
+            v = float(size)
+        except (TypeError, ValueError):
+            return
+        if p <= 0 or v <= 0:
+            return
+        scope = self._volume_profile_scope_for_time(now_et)
+        if scope is None:
+            return
+        self._ensure_volume_profile_session(now_et.date(), scope)
+        price_bin = self._volume_profile_price_bin(p)
+        self._volume_profile_bins[price_bin] = (
+            self._volume_profile_bins.get(price_bin, 0.0) + v
+        )
+        self._volume_profile_tick_count += 1
+        self._volume_profile_source = (
+            f"{self._volume_profile_source}+ticks"
+            if self._volume_profile_seeded_session_date == self._volume_profile_session_date
+            and self._volume_profile_seeded_scope == self._volume_profile_scope
+            and "ticks" not in self._volume_profile_source
+            else ("ticks_ext" if scope == "chart_session" else "ticks")
+        )
+        self._volume_profile_last_update_ts = now_et
 
     async def stop(self) -> None:
         # Bar callbacks live on the feed; we can't easily detach without
@@ -556,6 +599,12 @@ class ScalperEngine:
                     reason="live_1m_gap",
                 )
             self._append_chart_bar(bar)
+            # If tick-by-tick volume is not arriving, keep the visual
+            # profile moving by spreading each completed 1m bar's volume
+            # across its high-low range. As soon as live ticks arrive, we
+            # stop adding bar approximations to avoid double counting.
+            if self._volume_profile_tick_count <= 0:
+                self._add_volume_profile_bar_approx(bar)
         if self._in_indicator_session(bar):
             self.signals.on_bar_1m(bar)
 
@@ -667,6 +716,277 @@ class ScalperEngine:
             items = items[-maxlen:]
         self._chart_bars_1m.clear()
         self._chart_bars_1m.extend(items)
+
+    def _volume_profile_price_bin(self, price: float) -> float:
+        bin_size = max(
+            float(getattr(self.cfg, "scalper_volume_profile_bin_size_points", 0.05)),
+            0.01,
+        )
+        return round(math.floor((float(price) / bin_size) + 0.5) * bin_size, 4)
+
+    def _volume_profile_is_rth_time(self, ts: datetime) -> bool:
+        t = ts.time()
+        return RTH_OPEN < t <= RTH_CLOSE
+
+    def _volume_profile_fallback_enabled(self) -> bool:
+        return bool(
+            getattr(self.cfg, "scalper_volume_profile_fallback_to_chart_session", True)
+        )
+
+    def _volume_profile_scope_for_time(self, ts: datetime) -> Optional[str]:
+        if not getattr(self.cfg, "scalper_volume_profile_rth_only", True):
+            return "chart_session"
+        if self._volume_profile_is_rth_time(ts):
+            return "rth"
+        if not self._volume_profile_fallback_enabled():
+            return None
+        # Before RTH, draw an extended-hours profile. After an RTH profile
+        # exists, keep it visible instead of replacing it with after-hours.
+        if self._volume_profile_scope == "rth" and self._volume_profile_bins:
+            return None
+        return "chart_session"
+
+    def _volume_profile_active_scope(self, bars: list[Bar]) -> str:
+        if not getattr(self.cfg, "scalper_volume_profile_rth_only", True):
+            return "chart_session"
+        if any(self._volume_profile_is_rth_time(bar.ts) for bar in bars):
+            return "rth"
+        if self._volume_profile_fallback_enabled() and any(
+            self._in_chart_session(bar) for bar in bars
+        ):
+            return "chart_session"
+        return "rth"
+
+    def _ensure_volume_profile_session(self, session_date: Any, scope: str) -> None:
+        if (
+            self._volume_profile_session_date == session_date
+            and self._volume_profile_scope == scope
+        ):
+            return
+        self._volume_profile_bins.clear()
+        self._volume_profile_bar_keys.clear()
+        self._volume_profile_session_date = session_date
+        self._volume_profile_scope = scope
+        self._volume_profile_seeded_session_date = None
+        self._volume_profile_seeded_scope = None
+        self._volume_profile_tick_count = 0
+        self._volume_profile_source = "empty"
+        self._volume_profile_last_update_ts = None
+
+    def _volume_profile_bar_allowed(self, bar: Bar, scope: Optional[str] = None) -> bool:
+        if not getattr(self.cfg, "scalper_volume_profile_enabled", True):
+            return False
+        scope = scope or self._volume_profile_scope
+        if scope == "rth":
+            return self._volume_profile_is_rth_time(bar.ts)
+        return self._in_chart_session(bar)
+
+    def _volume_profile_active_session_date(
+        self,
+        bars: Optional[list[Bar]] = None,
+        scope: Optional[str] = None,
+    ) -> Any:
+        rows = bars if bars is not None else list(self._chart_bars_1m)
+        for bar in reversed(rows):
+            if self._volume_profile_bar_allowed(bar, scope):
+                return bar.ts.date()
+        return datetime.now(ET).date()
+
+    def _add_volume_profile_bar_approx(self, bar: Bar) -> None:
+        scope = self._volume_profile_scope_for_time(bar.ts)
+        if scope is None:
+            return
+        if not self._volume_profile_bar_allowed(bar, scope):
+            return
+        self._ensure_volume_profile_session(bar.ts.date(), scope)
+        key = bar.ts.isoformat()
+        if key in self._volume_profile_bar_keys:
+            return
+        try:
+            volume = float(bar.volume or 0.0)
+            low = float(bar.low)
+            high = float(bar.high)
+            close = float(bar.close)
+        except (TypeError, ValueError):
+            return
+        if volume <= 0 or close <= 0:
+            return
+        if high < low:
+            low, high = high, low
+        bin_size = max(
+            float(getattr(self.cfg, "scalper_volume_profile_bin_size_points", 0.05)),
+            0.01,
+        )
+        if high <= low:
+            bins = [self._volume_profile_price_bin(close)]
+        else:
+            start = self._volume_profile_price_bin(low)
+            end = self._volume_profile_price_bin(high)
+            if end < start:
+                start, end = end, start
+            count = max(1, int(math.floor(((end - start) / bin_size) + 0.5)) + 1)
+            bins = [round(start + (i * bin_size), 4) for i in range(count)]
+        add_each = volume / max(len(bins), 1)
+        for price_bin in bins:
+            self._volume_profile_bins[price_bin] = (
+                self._volume_profile_bins.get(price_bin, 0.0) + add_each
+            )
+        self._volume_profile_bar_keys.add(key)
+        self._volume_profile_source = (
+            (
+                "1m_approx_ext+ticks"
+                if scope == "chart_session"
+                else "1m_approx+ticks"
+            )
+            if self._volume_profile_tick_count > 0
+            else ("1m_approx_ext" if scope == "chart_session" else "1m_approx")
+        )
+        self._volume_profile_last_update_ts = bar.ts
+
+    def _seed_volume_profile_from_bars(self) -> None:
+        if not getattr(self.cfg, "scalper_volume_profile_enabled", True):
+            return
+        if not getattr(self.cfg, "scalper_volume_profile_seed_from_bars", True):
+            return
+        bars = sorted(self._chart_bars_1m, key=lambda b: b.ts)
+        if not bars:
+            return
+        scope = self._volume_profile_active_scope(bars)
+        session_date = self._volume_profile_active_session_date(bars, scope)
+        if (
+            self._volume_profile_seeded_session_date == session_date
+            and self._volume_profile_seeded_scope == scope
+        ):
+            return
+        self._ensure_volume_profile_session(session_date, scope)
+        for bar in bars:
+            if bar.ts.date() != session_date:
+                continue
+            if not self._volume_profile_bar_allowed(bar, scope):
+                continue
+            self._add_volume_profile_bar_approx(bar)
+        if self._volume_profile_bins:
+            self._volume_profile_seeded_session_date = session_date
+            self._volume_profile_seeded_scope = scope
+
+    @staticmethod
+    def _volume_profile_value_area(
+        rows: list[tuple[float, float]],
+        target_volume: float,
+    ) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        if not rows:
+            return None, None, None
+        poc_idx = max(range(len(rows)), key=lambda i: rows[i][1])
+        poc_price = rows[poc_idx][0]
+        included_lo = poc_idx
+        included_hi = poc_idx
+        cumulative = rows[poc_idx][1]
+        left = poc_idx - 1
+        right = poc_idx + 1
+        while cumulative < target_volume and (left >= 0 or right < len(rows)):
+            left_vol = rows[left][1] if left >= 0 else -1.0
+            right_vol = rows[right][1] if right < len(rows) else -1.0
+            if right_vol > left_vol:
+                cumulative += max(right_vol, 0.0)
+                included_hi = right
+                right += 1
+            else:
+                cumulative += max(left_vol, 0.0)
+                included_lo = left
+                left -= 1
+        val = rows[included_lo][0]
+        vah = rows[included_hi][0]
+        return poc_price, vah, val
+
+    @staticmethod
+    def _volume_profile_downsample(
+        rows: list[tuple[float, float]],
+        max_bins: int,
+    ) -> list[tuple[float, float]]:
+        if max_bins <= 0 or len(rows) <= max_bins:
+            return rows
+        step = int(math.ceil(len(rows) / max_bins))
+        out: list[tuple[float, float]] = []
+        for i in range(0, len(rows), step):
+            chunk = rows[i:i + step]
+            volume = sum(v for _, v in chunk)
+            if volume <= 0:
+                price = sum(p for p, _ in chunk) / max(len(chunk), 1)
+            else:
+                price = sum(p * v for p, v in chunk) / volume
+            out.append((round(price, 4), volume))
+        return out
+
+    def _volume_profile_snapshot(self, bars: list[Bar]) -> dict:
+        if not getattr(self.cfg, "scalper_volume_profile_enabled", True):
+            return {"enabled": False}
+        scope = self._volume_profile_active_scope(bars)
+        session_date = self._volume_profile_active_session_date(bars, scope)
+        if (
+            self._volume_profile_session_date != session_date
+            or self._volume_profile_scope != scope
+        ):
+            self._ensure_volume_profile_session(session_date, scope)
+        if not self._volume_profile_bins:
+            self._seed_volume_profile_from_bars()
+
+        rows = sorted(
+            (float(price), float(volume))
+            for price, volume in self._volume_profile_bins.items()
+            if float(volume) > 0
+        )
+        total_volume = sum(volume for _, volume in rows)
+        if not rows or total_volume <= 0:
+            return {
+                "enabled": True,
+                "ready": False,
+                "source": self._volume_profile_source,
+                "scope": self._volume_profile_scope,
+                "session_date": str(session_date),
+                "reason": "volume profile building",
+                "bin_size": float(getattr(self.cfg, "scalper_volume_profile_bin_size_points", 0.05)),
+                "bins": [],
+            }
+
+        value_area_pct = min(
+            max(float(getattr(self.cfg, "scalper_volume_profile_value_area_pct", 0.70)), 0.1),
+            0.99,
+        )
+        poc, vah, val = self._volume_profile_value_area(
+            rows,
+            total_volume * value_area_pct,
+        )
+        max_volume = max(volume for _, volume in rows)
+        max_bins = max(int(getattr(self.cfg, "scalper_volume_profile_max_bins", 180)), 20)
+        display_rows = self._volume_profile_downsample(rows, max_bins)
+        display_max = max(volume for _, volume in display_rows) if display_rows else max_volume
+        return {
+            "enabled": True,
+            "ready": True,
+            "source": self._volume_profile_source,
+            "scope": self._volume_profile_scope,
+            "session_date": str(session_date),
+            "bin_size": float(getattr(self.cfg, "scalper_volume_profile_bin_size_points", 0.05)),
+            "value_area_pct": value_area_pct,
+            "total_volume": total_volume,
+            "max_volume": max_volume,
+            "poc": poc,
+            "vah": vah,
+            "val": val,
+            "updated_ts": (
+                self._volume_profile_last_update_ts.isoformat()
+                if self._volume_profile_last_update_ts
+                else None
+            ),
+            "bins": [
+                {
+                    "price": price,
+                    "volume": volume,
+                    "pct": (volume / display_max) if display_max > 0 else 0.0,
+                }
+                for price, volume in display_rows
+            ],
+        }
 
     async def _bar_backfill_loop(self) -> None:
         interval = max(
@@ -989,6 +1309,7 @@ class ScalperEngine:
         quantity: int,
         trail_sl: bool = False,
         level_points: Optional[float] = None,
+        strike_override: Optional[float] = None,
     ) -> dict:
         """Buy the current near-ATM SPY option from the chart controls."""
         if self.trader is None:
@@ -1008,6 +1329,7 @@ class ScalperEngine:
             price,
             option_right,
             relax_liquidity=True,
+            strike_override=strike_override,
         )
         if option is None:
             return {
@@ -1038,6 +1360,7 @@ class ScalperEngine:
         underlying_stop: float,
         underlying_target1: float,
         trail_sl: bool = False,
+        strike_override: Optional[float] = None,
     ) -> dict:
         """Create an app-managed SPY chart limit trigger for a manual option buy."""
         if self.trader is None:
@@ -1055,8 +1378,14 @@ class ScalperEngine:
             stop = float(underlying_stop)
             target = float(underlying_target1)
             qty = int(quantity)
+            strike = (
+                float(strike_override)
+                if strike_override is not None
+                and str(strike_override).strip() != ""
+                else None
+            )
         except (TypeError, ValueError):
-            return {"ok": False, "error": "entry, SL, TP, and quantity must be numeric"}
+            return {"ok": False, "error": "entry, SL, TP, quantity, and strike must be numeric"}
         if qty <= 0:
             return {"ok": False, "error": "quantity must be >= 1"}
         if entry <= 0 or stop <= 0 or target <= 0:
@@ -1097,6 +1426,7 @@ class ScalperEngine:
             entry_underlying_price=entry,
             underlying_stop=stop,
             underlying_target1=target,
+            strike_override=strike,
             trail_sl=bool(trail_sl),
             reason="Manual chart limit",
         )
@@ -1141,6 +1471,75 @@ class ScalperEngine:
             for o in self._pending_manual_limits.values()
             if o.status in ("PENDING", "TRIGGERING")
         ]
+
+    async def manual_strike_choices(self, right: str = "C") -> dict:
+        """Return nearby SPY option strikes for the manual order picker."""
+        option_right = self._normalize_option_right(right)
+        if option_right is None:
+            return {"ok": False, "error": "side must be C/call or P/put"}
+        price = self._latest_underlying_price()
+        if price is None or price <= 0:
+            return {"ok": False, "error": "no live SPY price available"}
+        chain_params = await self._ensure_chain_params()
+        if not chain_params:
+            return {"ok": False, "error": "no option chain returned"}
+
+        today = datetime.utcnow().date()
+
+        def _dte(yyyymmdd: str) -> int:
+            try:
+                d = datetime.strptime(yyyymmdd, "%Y%m%d").date()
+            except ValueError:
+                return -1
+            return (d - today).days
+
+        expiries = [(e, _dte(e)) for e in chain_params.get("expirations", [])]
+        expiries = [
+            (e, d) for e, d in expiries
+            if 0 <= d <= int(getattr(self.cfg, "scalper_dte_max", 1))
+        ]
+        expiry = None
+        dte = None
+        if expiries:
+            expiry, dte = min(
+                expiries,
+                key=lambda t: abs(t[1] - int(getattr(self.cfg, "scalper_dte_target", 0))),
+            )
+
+        strikes = sorted(float(s) for s in chain_params.get("strikes", []) or [])
+        if not strikes:
+            return {"ok": False, "error": "option chain has no strikes"}
+        max_drift = max(
+            float(getattr(self.cfg, "scalper_manual_strike_picker_max_drift_pct", 0.03)),
+            0.001,
+        )
+        max_count = max(
+            int(getattr(self.cfg, "scalper_manual_strike_picker_count", 31)),
+            5,
+        )
+        near = [
+            s for s in strikes
+            if abs(s - float(price)) / max(abs(float(price)), 1e-9) <= max_drift
+        ]
+        if not near:
+            near = sorted(strikes, key=lambda s: abs(s - float(price)))[:max_count]
+        else:
+            near = sorted(near, key=lambda s: abs(s - float(price)))[:max_count]
+        near = sorted(near)
+
+        auto_option, _ = self._cached_contract(float(price), option_right)
+        auto_strike = auto_option.get("strike") if auto_option else None
+        return {
+            "ok": True,
+            "symbol": self.cfg.scalper_symbol,
+            "right": option_right,
+            "underlying_price": float(price),
+            "expiry": expiry,
+            "dte": dte,
+            "auto_strike": auto_strike,
+            "trading_class": chain_params.get("trading_class"),
+            "strikes": near,
+        }
 
     @staticmethod
     def _manual_limit_triggered(order: ManualLimitOrder, low: float, high: float) -> bool:
@@ -1204,6 +1603,7 @@ class ScalperEngine:
                 planned_entry,
                 order.right,
                 relax_liquidity=True,
+                strike_override=order.strike_override,
             )
             if option is None:
                 order.status = "REJECTED"
@@ -2727,8 +3127,9 @@ class ScalperEngine:
         right: str,
         *,
         relax_liquidity: bool = False,
+        strike_override: Optional[float] = None,
     ) -> tuple[Optional[dict], Optional[str]]:
-        if not relax_liquidity:
+        if strike_override is None and not relax_liquidity:
             cached, cache_error = self._cached_contract(underlying_price, right)
             if cached is not None:
                 return cached, None
@@ -2743,9 +3144,10 @@ class ScalperEngine:
                 underlying_price,
                 right,
                 relax_liquidity=relax_liquidity,
+                strike_override=strike_override,
             )
             if option is not None:
-                if not relax_liquidity:
+                if not relax_liquidity and strike_override is None:
                     self._store_option_cache(right, underlying_price, option)
                 return option, None
             last_error = error or "option snapshot unavailable"
@@ -2767,14 +3169,47 @@ class ScalperEngine:
         right: str,
         *,
         relax_liquidity: bool = False,
+        strike_override: Optional[float] = None,
     ) -> tuple[Optional[dict], Optional[str]]:
         chain_params = await self._ensure_chain_params()
         if not chain_params:
             return None, "no option chain returned"
+        if strike_override is not None:
+            try:
+                strike = float(strike_override)
+            except (TypeError, ValueError):
+                return None, "invalid strike override"
+            try:
+                snap = await self.client.option_snapshot_for_strike(
+                    self._stock,
+                    underlying_price=underlying_price,
+                    right=right,
+                    strike=strike,
+                    dte_target=self.cfg.scalper_dte_target,
+                    dte_min=0,
+                    dte_max=self.cfg.scalper_dte_max,
+                    wait_seconds=self.cfg.scalper_option_tick_wait_s,
+                    chain_params=chain_params,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("scalper option_snapshot_for_strike failed: %s", e)
+                return None, f"option_snapshot_for_strike failed: {e}"
+            if snap is None:
+                return None, f"selected strike {strike:g}{right} unavailable"
+            if snap.mid is None or snap.mid <= 0:
+                return None, f"selected strike {strike:g}{right} has no usable mid"
+            option = self._option_dict_from_snapshot(snap)
+            option["strike_override"] = True
+            return option, None
         min_oi = (
             0
             if relax_liquidity
             else max(int(getattr(self.cfg, "scalper_option_min_open_interest", 100)), 0)
+        )
+        selection_mode = (
+            "liquidity"
+            if relax_liquidity
+            else str(getattr(self.cfg, "scalper_option_selection_mode", "delta"))
         )
         try:
             snap = await self.client.atm_option_snapshot(
@@ -2787,9 +3222,38 @@ class ScalperEngine:
                 wait_seconds=self.cfg.scalper_option_tick_wait_s,
                 chain_params=chain_params,
                 liquidity_aware=not relax_liquidity,
-                n_strike_candidates=3,
-                max_strike_drift_pct=0.01,   # SPY chain is dense; stay tight
+                n_strike_candidates=max(
+                    1,
+                    int(getattr(self.cfg, "scalper_option_strike_candidates", 6)),
+                ),
+                max_strike_drift_pct=float(
+                    getattr(self.cfg, "scalper_option_max_strike_drift_pct", 0.01)
+                ),
                 min_open_interest=min_oi,
+                selection_mode=selection_mode,
+                target_delta=float(getattr(self.cfg, "scalper_option_target_delta", 0.50)),
+                max_spread_pct=self._normalise_pct(
+                    getattr(self.cfg, "scalper_option_max_spread_pct", 8.0)
+                ),
+                max_spread_points=max(
+                    float(getattr(self.cfg, "scalper_option_max_spread_cents", 0.0)),
+                    0.0,
+                ),
+                min_volume=(
+                    0
+                    if relax_liquidity
+                    else max(int(getattr(self.cfg, "scalper_option_min_volume", 0)), 0)
+                ),
+                delta_min=(
+                    None
+                    if relax_liquidity
+                    else float(getattr(self.cfg, "scalper_option_delta_min", 0.0))
+                ),
+                delta_max=(
+                    None
+                    if relax_liquidity
+                    else float(getattr(self.cfg, "scalper_option_delta_max", 1.0))
+                ),
             )
         except Exception as e:  # noqa: BLE001
             log.warning("scalper atm_option_snapshot failed: %s", e)
@@ -3057,6 +3521,7 @@ class ScalperEngine:
             "macro_trend": self.signals.macro_trend.state_summary(),
             "bar_backfill": dict(self._last_bar_backfill),
             "fibonacci": self._compute_chart_fibonacci_levels(),
+            "volume_profile": self._volume_profile_snapshot(bars),
             "pending_manual_limits": self.pending_manual_limits_snapshot(),
             "chart_1m_pressure": self._chart_1m_pressure_settings(),
         }

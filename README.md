@@ -1202,10 +1202,11 @@ Module 2 accepted/rejected debug includes:
 * `rejection_reason` when blocked.
 
 The live scalper chart also shows open-position P&L near the graph from
-streaming option quotes. Manual chart controls can buy a selected
-near-ATM SPY call/put or sell contracts from the newest tracked open
-position. Manual positions are marked for P&L but skip automated
-strategy exits, so they should be closed manually from the UI or IBKR.
+streaming option quotes. Manual chart controls can buy a selected SPY
+call/put, leave strike selection on `Auto`, or override the strike from
+the nearby-strike dropdown before buying or arming a chart limit trigger.
+Manual positions are marked for P&L but skip automated strategy exits,
+so they should be closed manually from the UI or IBKR.
 
 Trade detail pages include 5s, 1m, 5m, 15m, and daily charts. The 1m
 chart is the relevant setup chart for Module 1/2/3 entries, while the 5s
@@ -1337,10 +1338,11 @@ No signal: no trade.
 Outside RTH (09:30 – 16:00 ET) the bar gate refuses every bar and
 **resets both state machines** so a leg that started in pre-market
 can't bleed into the open. `SCALPER_SKIP_FIRST_N_MINUTES` /
-`SCALPER_SKIP_LAST_N_MINUTES` (default **5 / 5**) shave off the
-opening-auction whipsaw and the closing-cross drift. The VWAP 1m band
-indicator still builds from the full RTH session, including skipped
-minutes, but skipped minutes cannot emit trades.
+`SCALPER_SKIP_LAST_N_MINUTES` shave off the front/back of RTH for
+entries. Current default is **0 / 5**, so the scalper can evaluate from
+the regular-session open while still avoiding the closing-cross drift.
+The VWAP 1m band indicator still builds from the full RTH session,
+including skipped minutes, but skipped minutes cannot emit trades.
 
 ### Risk gate (alerts-only mode)
 
@@ -1395,7 +1397,7 @@ Lifecycle of one trade:
 
 | Phase | Logic |
 |---|---|
-| **Entry** | Size is risk-based when option delta is available, capped by `SCALPER_MAX_TRADE_CONTRACTS`; otherwise it falls back to `SCALPER_TRADE_QTY`. Limit order at the option mid. If unfilled after `SCALPER_ENTRY_REPRICE_SECONDS` (default **3 s**), cancel, refresh the quote, re-post at the new mid. Up to `SCALPER_MAX_REPRICE_ATTEMPTS` total (default **3**). |
+| **Entry** | Size is risk-based when option delta is available, capped by `SCALPER_MAX_TRADE_CONTRACTS`; otherwise it falls back to `SCALPER_TRADE_QTY`. Automated strategy entries post near the option mid plus `SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS`. Manual chart buys can be more aggressive with `SCALPER_MANUAL_ENTRY_PRICE_MODE=ask`, which posts at the current ask plus the same offset. If unfilled after `SCALPER_ENTRY_REPRICE_SECONDS` (default **2 s**), cancel, refresh the quote, re-post. Up to `SCALPER_MAX_REPRICE_ATTEMPTS` total (default **4**). If IBKR returns `Inactive`, the app stops retrying and surfaces the broker log message because that is an order-state rejection, not a normal limit miss. |
 | **Stop v2 override** | VWAP-band trades use `max(SCALPER_STOP_BUFFER_CENTS, SCALPER_STOP_BUFFER_ATR_MULT * ATR_1M)` and reject stop distances outside `SCALPER_MIN_STOP_DISTANCE_POINTS` to `SCALPER_MAX_STOP_DISTANCE_POINTS`. |
 | **Stop** | Initial stop = structural pullback extreme ± `SCALPER_STOP_BUFFER_CENTS` (default **5¢**), clamped by the leg origin. **R** = `|trigger − stop|`. |
 | **Option hard stop** | If the option mark falls by `SCALPER_OPTION_HARD_STOP_PCT` from entry, close the remaining quantity even if the underlying stop has not printed. |
@@ -1405,7 +1407,7 @@ Lifecycle of one trade:
 | **Fail-fast / runner** | Optional. If `SCALPER_FAIL_FAST_SECONDS > 0`, VWAP-band and 1m trend modules can exit early when price has not moved `SCALPER_FAIL_FAST_MIN_R` in favor. Set the seconds value to `0` to disable; the current `.env` does this. |
 | **Loss cooldown** | After failed VWAP-band reversals, same-direction trades are cooled down with `SCALPER_COOLDOWN_AFTER_LOSS_SECONDS`; repeated failures can lock that direction until VWAP is touched. |
 | **Daily P&L cap** | Realized P&L summed over the ET session date. Once it crosses `SCALPER_DAILY_LOSS_CAP_USD` (default **−$300**), new entries are blocked for the rest of the day. |
-| **Shutdown** | On engine stop / process exit, all open positions are closed at market so nothing is orphaned across restarts. |
+| **Shutdown** | Controlled by `SCALPER_CLOSE_POSITIONS_ON_SHUTDOWN`. Default is `false`: app shutdown leaves IBKR positions untouched and persists them for warmup. When `true`, graceful shutdown closes open scalper positions at market. |
 
 Pyramiding is disabled — only **one open position per direction** at a
 time. A long-side fire while we're already long is dropped. Manual UI
@@ -1423,6 +1425,7 @@ SCALPER_CLIENT_ID=44            # defaults to IB_CLIENT_ID + 2
 SCALPER_SYMBOL=SPY
 SCALPER_TRADE_ENABLED=false     # alerts-only until you flip this to true
 SCALPER_TRADE_QTY=1
+SCALPER_CLOSE_POSITIONS_ON_SHUTDOWN=false # do not auto-close IBKR positions when app exits
 SCALPER_RISK_SIZING_ENABLED=true
 SCALPER_MAX_RISK_PER_TRADE_USD=15.0
 SCALPER_MAX_TRADE_CONTRACTS=3
@@ -1557,8 +1560,10 @@ SCALPER_1M_BACKFILL_ENABLED=true
 SCALPER_1M_BACKFILL_INTERVAL_SECONDS=20.0
 SCALPER_1M_BACKFILL_MAX_LOOKBACK_MINUTES=45
 SCALPER_RTH_ONLY=true
-SCALPER_SKIP_FIRST_N_MINUTES=5
+SCALPER_SKIP_FIRST_N_MINUTES=0
 SCALPER_SKIP_LAST_N_MINUTES=5
+SCALPER_MANUAL_STRIKE_PICKER_COUNT=31
+SCALPER_MANUAL_STRIKE_PICKER_MAX_DRIFT_PCT=0.03
 
 # --- risk caps (alerts) ---
 SCALPER_MAX_ALERTS_PER_DAY=30
@@ -1570,18 +1575,23 @@ SCALPER_DTE_TARGET=0
 SCALPER_DTE_MAX=1
 SCALPER_OPTION_MAX_SPREAD_PCT=8
 SCALPER_OPTION_MAX_SPREAD_CENTS=0.05
-SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS=0.01
+SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS=0.02
+SCALPER_MANUAL_ENTRY_PRICE_MODE=ask       # manual chart buy: ask+offset; automated entries stay mid+offset
 SCALPER_OPTION_MAX_FILL_WAIT_SECONDS=2
 SCALPER_OPTION_MAX_CHASE_CENTS=0.03
 SCALPER_REJECT_IF_UNDERLYING_MOVED_R_BEFORE_FILL=0.25
 SCALPER_OPTION_MIN_VOLUME=500
-SCALPER_OPTION_MIN_OPEN_INTEREST=1000
+SCALPER_OPTION_MIN_OPEN_INTEREST=0      # 0DTE OI can be stale intraday; use volume/spread first
 SCALPER_OPTION_DELTA_MIN=0.40
 SCALPER_OPTION_DELTA_MAX=0.60
+SCALPER_OPTION_SELECTION_MODE=delta       # scalper picker: target delta before OI hubs
+SCALPER_OPTION_TARGET_DELTA=0.50
+SCALPER_OPTION_STRIKE_CANDIDATES=6
+SCALPER_OPTION_MAX_STRIKE_DRIFT_PCT=0.01
 
 # --- paper trader (PR3) ---
-SCALPER_ENTRY_REPRICE_SECONDS=3.0
-SCALPER_MAX_REPRICE_ATTEMPTS=3
+SCALPER_ENTRY_REPRICE_SECONDS=2.0
+SCALPER_MAX_REPRICE_ATTEMPTS=4
 SCALPER_STOP_BUFFER_CENTS=0.05
 SCALPER_STOP_BUFFER_ATR_MULT=0.10
 SCALPER_MIN_STOP_DISTANCE_POINTS=0.08
@@ -1600,6 +1610,9 @@ SCALPER_TRAIL_CHANDELIER_ENABLED=true
 SCALPER_TRAIL_CHANDELIER_R_MULT=1.0    # trail best SPY print by 1R
 SCALPER_TRAIL_MIN_IMPROVEMENT_POINTS=0.01
 SCALPER_MAX_HOLD_SECONDS=120           # 2 min catch-all time stop
+SCALPER_UNDERLYING_EXIT_TRIGGER_MODE=close   # back-compat default
+SCALPER_UNDERLYING_STOP_TRIGGER_MODE=close   # safer: require 5s close beyond SL
+SCALPER_UNDERLYING_TARGET_TRIGGER_MODE=touch # fast TP: 5s high/low touch, legacy behavior
 SCALPER_FAIL_FAST_SECONDS=0            # 0 disables fail-fast
 SCALPER_FAIL_FAST_MIN_R=0.25
 SCALPER_COOLDOWN_AFTER_LOSS_SECONDS=180
@@ -1637,6 +1650,15 @@ SCALPER_FIB_ALLOW_LOOKBACK_RANGE_FALLBACK=true
 SCALPER_FIB_FALLBACK_MIN_RANGE_POINTS=0.50
 SCALPER_FIB_FALLBACK_LOOKBACK_BARS=80
 SCALPER_FIB_FALLBACK_MAX_AGE_BARS=80
+
+# Live 1m chart volume profile
+SCALPER_VOLUME_PROFILE_ENABLED=true
+SCALPER_VOLUME_PROFILE_BIN_SIZE_POINTS=0.05
+SCALPER_VOLUME_PROFILE_VALUE_AREA_PCT=0.70
+SCALPER_VOLUME_PROFILE_RTH_ONLY=true
+SCALPER_VOLUME_PROFILE_FALLBACK_TO_CHART_SESSION=true
+SCALPER_VOLUME_PROFILE_SEED_FROM_BARS=true
+SCALPER_VOLUME_PROFILE_MAX_BINS=180
 ```
 
 The Fibonacci overlay on the live 1m scalper chart is chart context
@@ -1684,13 +1706,36 @@ The confluence settings are documented for chart/debug use. In the
 current chart-only implementation, Fibonacci levels do not alter module
 scores or trade selection.
 
+The live 1m chart also draws a chart-only volume profile on the right
+side of the candle pane. It aggregates SPY volume by price, not by time:
+
+* On restart, `SCALPER_VOLUME_PROFILE_SEED_FROM_BARS=true` seeds an
+  approximate profile from cached 1m bars by spreading each bar's volume
+  across its high-low range.
+* While the feed is live, tick-by-tick last prints update the profile
+  at the actual traded price.
+* `SCALPER_VOLUME_PROFILE_BIN_SIZE_POINTS=0.05` groups SPY prints into
+  five-cent price buckets.
+* `SCALPER_VOLUME_PROFILE_VALUE_AREA_PCT=0.70` calculates the 70% value
+  area around the point of control.
+* `SCALPER_VOLUME_PROFILE_RTH_ONLY=true` keeps the profile anchored to
+  regular trading hours even when the chart itself shows extended hours.
+* `SCALPER_VOLUME_PROFILE_FALLBACK_TO_CHART_SESSION=true` draws an
+  extended-hours profile before the first RTH bar exists; once RTH bars
+  arrive, the profile resets to the regular-session profile.
+
+The overlay highlights `POC` (point of control), `VAH`, and `VAL`. It
+is visual context only; it does not create signals, change scores,
+submit orders, or modify stops/targets.
+
 ### API surface
 
 ```
 GET  /api/scalper/state         # feed + signal-machine + risk + trader summary
 GET  /api/scalper/alerts?limit  # rolling 200-deep alert ring (newest first)
 GET  /api/scalper/positions     # open + recently-closed paper positions w/ P&L
-GET  /api/scalper/chart         # live 1m chart bars + indicators + signals + fibs
+GET  /api/scalper/chart         # live 1m chart bars + indicators + signals + fibs + volume profile
+GET  /api/scalper/manual-strikes # nearby option strikes for manual override
 POST /api/scalper/manual-order  # manual UI buy/sell controls for tracked scalps
 ```
 

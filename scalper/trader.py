@@ -214,7 +214,7 @@ class PaperTrader:
             "max_contracts=%d, target1=%.1fR, target2=%.1fR, "
             "trail_bars=%d, trail_lock=%s, trail_giveback=%.2fR, "
             "max_hold=%ds, fail_fast=%ds/%.2fR, "
-            "daily_loss_cap=%.2f",
+            "stop_mode=%s, target_mode=%s, daily_loss_cap=%.2f",
             self.cfg.scalper_trade_qty,
             self.cfg.scalper_risk_sizing_enabled,
             self.cfg.scalper_max_risk_per_trade_usd,
@@ -227,17 +227,28 @@ class PaperTrader:
             self.cfg.scalper_max_hold_seconds,
             self.cfg.scalper_fail_fast_seconds,
             self.cfg.scalper_fail_fast_min_r,
+            self._underlying_stop_mode(),
+            self._underlying_target_mode(),
             self.cfg.scalper_daily_loss_cap_usd,
         )
 
     async def stop(self) -> None:
-        # Force-close everything at market on shutdown so we never leave
-        # an open paper position dangling between restarts.
-        for pos in list(self.open_positions):
-            try:
-                await self._close_at_market(pos, "engine shutdown", qty=pos.qty_open)
-            except Exception:  # noqa: BLE001
-                log.exception("close-on-stop failed")
+        if bool(getattr(self.cfg, "scalper_close_positions_on_shutdown", False)):
+            for pos in list(self.open_positions):
+                try:
+                    await self._close_at_market(
+                        pos, "engine shutdown", qty=pos.qty_open
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("close-on-stop failed")
+        elif self.open_positions:
+            log.warning(
+                "PaperTrader shutdown: leaving %d open IBKR position(s) untouched; "
+                "app-managed SL/TP/trailing are inactive while the app is closed",
+                len(self.open_positions),
+            )
+            for pos in list(self.open_positions):
+                self._persist_position(pos)
         for pos in list(self.open_positions):
             self._unsubscribe_position_quote(pos)
         self._started = False
@@ -415,6 +426,9 @@ class PaperTrader:
             sig=sig,
             underlying_r=0.0,
             enforce_quote_filters=False,
+            initial_bid=snapshot.get("bid"),
+            initial_ask=snapshot.get("ask"),
+            price_mode=getattr(self.cfg, "scalper_manual_entry_price_mode", "ask"),
         )
         if fill_price is None:
             msg = fill_error or "manual entry limit not filled"
@@ -682,17 +696,37 @@ class PaperTrader:
     ) -> Optional[str]:
         eps = 5e-3
         entry = float(pos.underlying_at_entry)
+        current = self._position_reference_underlying_price(pos)
         if pos.direction == Direction.LONG:
-            if underlying_stop is not None and float(underlying_stop) >= entry - eps:
-                return "for a long, stop must be below entry SPY"
+            if (
+                underlying_stop is not None
+                and current is not None
+                and float(underlying_stop) >= current - eps
+            ):
+                return "for a long, stop must be below current SPY"
             if underlying_target1 is not None and float(underlying_target1) <= entry + eps:
                 return "for a long, TP must be above entry SPY"
         else:
-            if underlying_stop is not None and float(underlying_stop) <= entry + eps:
-                return "for a short/put, stop must be above entry SPY"
+            if (
+                underlying_stop is not None
+                and current is not None
+                and float(underlying_stop) <= current + eps
+            ):
+                return "for a short/put, stop must be above current SPY"
             if underlying_target1 is not None and float(underlying_target1) >= entry - eps:
                 return "for a short/put, TP must be below entry SPY"
         return None
+
+    def _position_reference_underlying_price(self, pos: Position) -> Optional[float]:
+        """Best available current SPY price for validating chart edits."""
+        latest = self._latest_underlying_price()
+        if latest is not None and latest > 0:
+            return latest
+        try:
+            value = float(pos.last_underlying)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
 
     def update_position_underlying_levels(
         self,
@@ -839,13 +873,62 @@ class PaperTrader:
             pos.underlying_stop = min(float(leg.underlying_stop) for leg in legs)
             pos.underlying_target1 = max(float(leg.underlying_target1) for leg in legs)
 
+    @staticmethod
+    def _normalise_underlying_trigger_mode(value: object) -> str:
+        mode = str(
+            value or "touch"
+        ).strip().lower()
+        if mode in {"close", "closed", "confirm", "confirmed", "safer", "safe"}:
+            return "close"
+        return "touch"
+
+    def _underlying_stop_mode(self) -> str:
+        return self._normalise_underlying_trigger_mode(
+            getattr(
+                self.cfg,
+                "scalper_underlying_stop_trigger_mode",
+                getattr(self.cfg, "scalper_underlying_exit_trigger_mode", "touch"),
+            )
+        )
+
+    def _underlying_target_mode(self) -> str:
+        return self._normalise_underlying_trigger_mode(
+            getattr(self.cfg, "scalper_underlying_target_trigger_mode", "touch")
+        )
+
+    def _bar_low_high_for_mode(self, bar: Bar, mode: str) -> tuple[float, float]:
+        if self._normalise_underlying_trigger_mode(mode) == "close":
+            close = float(bar.close)
+            return close, close
+        return float(bar.low), float(bar.high)
+
+    def _safe_bar_low_high(self, bar: Bar) -> tuple[float, float]:
+        return self._bar_low_high_for_mode(bar, self._underlying_stop_mode())
+
+    def _favorable_bar_price(self, direction: Direction, bar: Bar) -> float:
+        low, high = self._safe_bar_low_high(bar)
+        return high if direction == Direction.LONG else low
+
+    def _stop_hit(self, direction: Direction, bar: Bar, stop: float) -> bool:
+        low, high = self._bar_low_high_for_mode(bar, self._underlying_stop_mode())
+        if direction == Direction.LONG:
+            return low <= float(stop)
+        return high >= float(stop)
+
+    def _target_hit(self, direction: Direction, bar: Bar, target: float) -> bool:
+        low, high = self._bar_low_high_for_mode(bar, self._underlying_target_mode())
+        if direction == Direction.LONG:
+            return high >= float(target)
+        return low <= float(target)
+
     # ------------------------------------------------------------------ #
     # 5s bar processor
     # ------------------------------------------------------------------ #
     def _on_bar_5s(self, bar: Bar) -> None:
         self._last_monitor_heartbeat_ts = self._now_like_feed()
-        self._recent_lows.append(bar.low)
-        self._recent_highs.append(bar.high)
+        safe_low, safe_high = self._safe_bar_low_high(bar)
+        self._recent_lows.append(safe_low)
+        self._recent_highs.append(safe_high)
         self._maybe_reset_direction_locks(bar)
         if not self.open_positions:
             return
@@ -872,12 +955,12 @@ class PaperTrader:
             if pos.direction == Direction.LONG:
                 pos.best_underlying = max(
                     pos.best_underlying or pos.underlying_at_entry,
-                    bar.high,
+                    self._favorable_bar_price(pos.direction, bar),
                 )
             else:
                 pos.best_underlying = min(
                     pos.best_underlying or pos.underlying_at_entry,
-                    bar.low,
+                    self._favorable_bar_price(pos.direction, bar),
                 )
             if pos.manual:
                 await self._mark_position_quote(pos)
@@ -894,33 +977,21 @@ class PaperTrader:
                     await self._mark_position_quote(pos)
                     continue
                 stop_reason = "trail stop" if pos.half_taken else "stop hit"
-                if pos.direction == Direction.LONG:
-                    if bar.low <= pos.underlying_stop:
-                        await self._close_at_market(
-                            pos, stop_reason, qty=pos.qty_open
-                        )
-                        continue
-                else:
-                    if bar.high >= pos.underlying_stop:
-                        await self._close_at_market(
-                            pos, stop_reason, qty=pos.qty_open
-                        )
-                        continue
+                if self._stop_hit(pos.direction, bar, pos.underlying_stop):
+                    await self._close_at_market(
+                        pos, stop_reason, qty=pos.qty_open
+                    )
+                    continue
                 # Mirror the legged early-arm in the legacy (non-legged)
                 # manual path so behaviour is consistent across both.
                 self._maybe_arm_manual_position_trail_early(pos)
                 if not pos.half_taken:
-                    if pos.direction == Direction.LONG and bar.high >= pos.underlying_target1:
-                        await self._partial_exit_target1(pos)
-                    elif pos.direction == Direction.SHORT and bar.low <= pos.underlying_target1:
+                    if self._target_hit(pos.direction, bar, pos.underlying_target1):
                         await self._partial_exit_target1(pos)
                     if pos.closed:
                         continue
                 if pos.half_taken and pos.underlying_target2 is not None:
-                    if pos.direction == Direction.LONG and bar.high >= pos.underlying_target2:
-                        await self._close_at_market(pos, "target2 final", qty=pos.qty_open)
-                        continue
-                    if pos.direction == Direction.SHORT and bar.low <= pos.underlying_target2:
+                    if self._target_hit(pos.direction, bar, pos.underlying_target2):
                         await self._close_at_market(pos, "target2 final", qty=pos.qty_open)
                         continue
                 if pos.trail_active and (
@@ -948,19 +1019,14 @@ class PaperTrader:
                 await self._close_at_market(pos, "time stop", qty=pos.qty_open)
                 continue
 
-            # --- 2. Stop hit (uses the bar's adverse extreme) --------------
+            # --- 2. Stop hit (touch or close-confirmed, per config) --------
             # Distinguish a post-T1 trail-stop exit so observability /
             # alerts can show whether the stop closed in profit
             # (trail_stop) or at the original loss level (stop hit).
             stop_reason = "trail stop" if pos.half_taken else "stop hit"
-            if pos.direction == Direction.LONG:
-                if bar.low <= pos.underlying_stop:
-                    await self._close_at_market(pos, stop_reason, qty=pos.qty_open)
-                    continue
-            else:
-                if bar.high >= pos.underlying_stop:
-                    await self._close_at_market(pos, stop_reason, qty=pos.qty_open)
-                    continue
+            if self._stop_hit(pos.direction, bar, pos.underlying_stop):
+                await self._close_at_market(pos, stop_reason, qty=pos.qty_open)
+                continue
 
             # --- 3. Target1 → half-off + breakeven stop --------------------
             if (
@@ -985,18 +1051,13 @@ class PaperTrader:
                 continue
 
             if not pos.half_taken:
-                if pos.direction == Direction.LONG and bar.high >= pos.underlying_target1:
-                    await self._partial_exit_target1(pos)
-                elif pos.direction == Direction.SHORT and bar.low <= pos.underlying_target1:
+                if self._target_hit(pos.direction, bar, pos.underlying_target1):
                     await self._partial_exit_target1(pos)
                 if pos.closed:
                     continue
 
             if pos.half_taken and pos.underlying_target2 is not None:
-                if pos.direction == Direction.LONG and bar.high >= pos.underlying_target2:
-                    await self._close_at_market(pos, "target2 final", qty=pos.qty_open)
-                    continue
-                if pos.direction == Direction.SHORT and bar.low <= pos.underlying_target2:
+                if self._target_hit(pos.direction, bar, pos.underlying_target2):
                     await self._close_at_market(pos, "target2 final", qty=pos.qty_open)
                     continue
 
@@ -1016,7 +1077,7 @@ class PaperTrader:
             stop = float(leg.underlying_stop)
             target = float(leg.underlying_target1)
             if pos.direction == Direction.LONG:
-                if bar.low <= stop:
+                if self._stop_hit(pos.direction, bar, stop):
                     await self._close_at_market(
                         pos,
                         f"manual leg {leg.id} stop hit",
@@ -1032,7 +1093,7 @@ class PaperTrader:
                 # trade is still developing. The TP-anchored bump
                 # still fires below when target1 actually touches.
                 self._maybe_arm_manual_leg_trail_early(pos, leg)
-                if not leg.trail_active and bar.high >= target:
+                if not leg.trail_active and self._target_hit(pos.direction, bar, target):
                     if self._manual_leg_trail_enabled(pos, leg):
                         self._activate_manual_leg_trail(pos, leg)
                         self._update_manual_leg_trailing_stop(pos, leg)
@@ -1050,11 +1111,11 @@ class PaperTrader:
                     # already armed (early-arm path), preserve the
                     # legacy TP-ratchet behaviour by anchoring the
                     # stop at TP if it isn't there yet.
-                    if bar.high >= target:
+                    if self._target_hit(pos.direction, bar, target):
                         self._ratchet_manual_leg_stop_to_tp(pos, leg)
                     self._update_manual_leg_trailing_stop(pos, leg)
             else:
-                if bar.high >= stop:
+                if self._stop_hit(pos.direction, bar, stop):
                     await self._close_at_market(
                         pos,
                         f"manual leg {leg.id} stop hit",
@@ -1064,7 +1125,7 @@ class PaperTrader:
                     )
                     continue
                 self._maybe_arm_manual_leg_trail_early(pos, leg)
-                if not leg.trail_active and bar.low <= target:
+                if not leg.trail_active and self._target_hit(pos.direction, bar, target):
                     if self._manual_leg_trail_enabled(pos, leg):
                         self._activate_manual_leg_trail(pos, leg)
                         self._update_manual_leg_trailing_stop(pos, leg)
@@ -1078,7 +1139,7 @@ class PaperTrader:
                     )
                     continue
                 if leg.trail_active:
-                    if bar.low <= target:
+                    if self._target_hit(pos.direction, bar, target):
                         self._ratchet_manual_leg_stop_to_tp(pos, leg)
                     self._update_manual_leg_trailing_stop(pos, leg)
         if not pos.closed:
@@ -1747,15 +1808,37 @@ class PaperTrader:
         sig: FireSignal,
         underlying_r: float,
         enforce_quote_filters: bool = True,
+        initial_bid: Optional[float] = None,
+        initial_ask: Optional[float] = None,
+        price_mode: Optional[str] = None,
     ) -> tuple[Optional[float], Optional[str]]:
         attempts = max(self.cfg.scalper_max_reprice_attempts, 1)
         wait_s = max(
-            float(getattr(self.cfg, "scalper_option_max_fill_wait_seconds", 0.0)),
+            float(
+                getattr(
+                    self.cfg,
+                    "scalper_entry_reprice_seconds",
+                    getattr(self.cfg, "scalper_option_max_fill_wait_seconds", 0.0),
+                )
+            ),
             0.5,
         )
         offset = max(float(getattr(self.cfg, "scalper_option_entry_limit_offset_cents", 0.0)), 0.0)
         max_chase = max(float(getattr(self.cfg, "scalper_option_max_chase_cents", 0.0)), 0.0)
         original_mid = float(mid)
+        bid: Optional[float]
+        ask: Optional[float]
+        try:
+            bid = float(initial_bid) if initial_bid is not None else None
+        except (TypeError, ValueError):
+            bid = None
+        try:
+            ask = float(initial_ask) if initial_ask is not None else None
+        except (TypeError, ValueError):
+            ask = None
+        mode = str(price_mode or "mid").strip().lower()
+        last_limit_px: Optional[float] = None
+        last_status: Optional[str] = None
         for i in range(1, attempts + 1):
             move_reject = self._underlying_fill_move_reject(sig, underlying_r)
             if move_reject:
@@ -1765,9 +1848,27 @@ class PaperTrader:
                     f"option chase {float(mid) - original_mid:.2f} "
                     f"> {max_chase:.2f}"
                 )
-            limit_px = round(float(mid) + offset, 2)
+            base_px = float(mid)
+            if mode in ("ask", "at_ask", "marketable", "marketable_limit"):
+                if ask is not None and ask > 0:
+                    base_px = max(base_px, float(ask))
+            limit_px = round(base_px + offset, 2)
             if limit_px <= 0:
                 return None, "entry limit price <= 0"
+            last_limit_px = limit_px
+            log.info(
+                "Entry limit attempt %d/%d %s qty=%d limit=%.2f "
+                "(mode=%s bid=%s mid=%.2f ask=%s)",
+                i,
+                attempts,
+                getattr(contract, "localSymbol", None) or getattr(contract, "symbol", ""),
+                qty,
+                limit_px,
+                mode,
+                f"{bid:.2f}" if bid is not None else "n/a",
+                float(mid),
+                f"{ask:.2f}" if ask is not None else "n/a",
+            )
             trade = self.client.place_limit(contract, "BUY", qty, limit_px)
             deadline = asyncio.get_event_loop().time() + wait_s
             while asyncio.get_event_loop().time() < deadline:
@@ -1776,9 +1877,16 @@ class PaperTrader:
                     self.client.cancel_order(trade)
                     return None, move_reject
                 status = getattr(trade.orderStatus, "status", "")
+                last_status = status
                 if status == "Filled":
                     return float(trade.orderStatus.avgFillPrice), None
-                if status in ("Cancelled", "ApiCancelled", "Inactive"):
+                if status == "Inactive":
+                    detail = self._trade_status_detail(trade)
+                    self.client.cancel_order(trade)
+                    if detail:
+                        return None, f"IBKR order inactive: {detail}"
+                    return None, "IBKR order inactive"
+                if status in ("Cancelled", "ApiCancelled"):
                     break
                 await asyncio.sleep(0.1)
             # Not filled — cancel and refresh mid.
@@ -1795,7 +1903,40 @@ class PaperTrader:
             mid = new_mid
             log.debug("Entry reprice attempt %d/%d at mid=%.2f",
                      i + 1, attempts, mid)
-        return None, "entry limit not filled"
+        bid_s = f"{bid:.2f}" if bid is not None else "n/a"
+        ask_s = f"{ask:.2f}" if ask is not None else "n/a"
+        limit_s = f"{last_limit_px:.2f}" if last_limit_px is not None else "n/a"
+        return (
+            None,
+            "entry limit not filled "
+            f"(mode={mode} attempts={attempts} last_limit={limit_s} "
+            f"bid={bid_s} mid={float(mid):.2f} ask={ask_s} "
+            f"status={last_status or 'n/a'})",
+        )
+
+    @staticmethod
+    def _trade_status_detail(trade) -> str:
+        """Return broker details attached to an IBKR Trade, when available."""
+        details: list[str] = []
+        advanced = getattr(trade, "advancedError", None)
+        if advanced:
+            details.append(str(advanced))
+        for entry in reversed(list(getattr(trade, "log", []) or [])[-3:]):
+            code = getattr(entry, "errorCode", None)
+            message = getattr(entry, "message", None)
+            status = getattr(entry, "status", None)
+            text = str(message or "").strip()
+            if code is not None and text:
+                details.append(f"{code}: {text}")
+            elif text:
+                details.append(text)
+            elif status:
+                details.append(str(status))
+        unique: list[str] = []
+        for detail in details:
+            if detail and detail not in unique:
+                unique.append(detail)
+        return "; ".join(unique)
 
     async def _refresh_quote(
         self,
@@ -2662,6 +2803,8 @@ class PaperTrader:
             ),
             "realized_pnl_today": self._realized_pnl_today,
             "daily_loss_cap_usd": self.cfg.scalper_daily_loss_cap_usd,
+            "underlying_stop_trigger_mode": self._underlying_stop_mode(),
+            "underlying_target_trigger_mode": self._underlying_target_mode(),
             "vwap_reversal_cooldowns": {
                 direction.value: (
                     self._loss_cooldown_until[direction].isoformat()

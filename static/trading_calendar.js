@@ -14,9 +14,16 @@
 
   function fmtUsd(n) {
     const x = Number(n);
-    if (!Number.isFinite(x)) return "—";
-    const sign = x < 0 ? "−" : "";
+    if (!Number.isFinite(x)) return "-";
+    const sign = x < 0 ? "-" : "";
     return `${sign}$${Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function fmtPct(n) {
+    const x = Number(n);
+    if (!Number.isFinite(x)) return "-";
+    const sign = x > 0 ? "+" : x < 0 ? "-" : "";
+    return `${sign}${Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
   }
 
   function isoDate(y, m, d) {
@@ -69,7 +76,9 @@
         const has = info && (info.trades > 0 || Number(info.pnl) !== 0);
         const pnl = info ? Number(info.pnl) : 0;
         const n = info ? Number(info.trades) : 0;
+        const avgRet = info ? Number(info.avg_return_pct) : NaN;
         const pnlCls = !has ? "" : pnl >= 0 ? "pos" : "neg";
+        const retCls = !Number.isFinite(avgRet) ? "" : avgRet >= 0 ? "pos" : "neg";
         const sel = selectedIso === iso ? " tc-selected" : "";
         const dataCls = has ? " tc-has-data" : "";
         rows.push(`<td class='tc-day${dataCls}${sel}' data-iso='${iso}'>`);
@@ -77,9 +86,12 @@
         rows.push(`<span class='tc-day-num'>${d}</span>`);
         if (has) {
           rows.push(`<span class='tc-day-pnl ${pnlCls}'>${fmtUsd(pnl)}</span>`);
+          if (Number.isFinite(avgRet)) {
+            rows.push(`<span class='tc-day-return ${retCls}'>avg ${fmtPct(avgRet)}</span>`);
+          }
           rows.push(`<span class='tc-day-n'>${n} trade${n === 1 ? "" : "s"}</span>`);
         } else {
-          rows.push("<span class='tc-day-pnl tc-muted'>—</span>");
+          rows.push("<span class='tc-day-pnl tc-muted'>-</span>");
         }
         rows.push("</div></td>");
       }
@@ -104,8 +116,8 @@
     const title = $("tcDetailTitle");
     const body = $("tcDetailBody");
     detail.hidden = false;
-    title.textContent = `Trades · ${iso}`;
-    body.innerHTML = "<div class='tc-loading'>Loading…</div>";
+    title.textContent = `Trades - ${iso}`;
+    body.innerHTML = "<div class='tc-loading'>Loading...</div>";
 
     try {
       const data = await fetchDay(iso);
@@ -114,13 +126,15 @@
         body.innerHTML = "<div class='tc-empty-day'>No trades found for this date.</div>";
         return;
       }
-      const head = "<tr><th>Contract</th><th>Side</th><th>Strategy</th><th class='right'>P&amp;L</th><th>Exit</th><th class='mono'>Close</th></tr>";
+      const head = "<tr><th>Contract</th><th>Side</th><th>Strategy</th><th class='right'>P&amp;L</th><th class='right'>Ret %</th><th>Exit</th><th class='mono'>Close</th></tr>";
       const rows = trades.map((t) => {
         const side = String(t.direction || "");
-        const manual = t.manual ? " · manual" : "";
-        const strat = `${escapeHtml(String(t.strategy || "—"))}${manual}`;
+        const manual = t.manual ? " - manual" : "";
+        const strat = `${escapeHtml(String(t.strategy || "-"))}${manual}`;
         const pnl = Number(t.realized_pnl_usd);
+        const ret = Number(t.return_pct);
         const pCls = pnl >= 0 ? "pos" : "neg";
+        const rCls = !Number.isFinite(ret) ? "muted" : ret >= 0 ? "pos" : "neg";
         const tid = t.id != null && t.id !== "" ? String(t.id) : "";
         const href = tid ? `/scalper/trade/${encodeURIComponent(tid)}` : "";
         const hrefAttr = href ? ` data-trade-href="${escapeAttr(href)}"` : "";
@@ -129,8 +143,9 @@
           <td><span class="${side === "LONG" ? "long" : "short"}">${escapeHtml(side)}</span></td>
           <td>${strat}</td>
           <td class="right ${pCls} mono">${fmtUsd(pnl)}</td>
-          <td>${escapeHtml(String(t.close_reason || "—"))}</td>
-          <td class="mono muted small">${escapeHtml(String(t.close_ts || t.entry_ts || "—").slice(0, 19))}</td>
+          <td class="right ${rCls} mono">${fmtPct(ret)}</td>
+          <td>${escapeHtml(String(t.close_reason || "-"))}</td>
+          <td class="mono muted small">${escapeHtml(String(t.close_ts || t.entry_ts || "-").slice(0, 19))}</td>
         </tr>`;
       });
       body.innerHTML = `<table class='tbl tc-table'><thead>${head}</thead><tbody>${rows.join("")}</tbody></table>`;
@@ -167,14 +182,14 @@
   }
 
   async function loadMonth() {
-    $("tcGridWrap").innerHTML = "<div class='tc-loading'>Loading calendar…</div>";
+    $("tcGridWrap").innerHTML = "<div class='tc-loading'>Loading calendar...</div>";
     $("tcPersistHint").textContent = "";
     try {
       const data = await fetchCalendar(viewYear, viewMonth);
       dayMap = data.days || {};
       if (data.persisted === false) {
         $("tcPersistHint").textContent =
-          "Persistence is off — calendar will stay empty until scalper SQLite store is enabled.";
+          "Persistence is off - calendar will stay empty until scalper SQLite store is enabled.";
       } else {
         $("tcPersistHint").textContent =
           "Totals use stored closed trades. Days before close_ts was added fall back to entry date.";

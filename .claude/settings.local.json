@@ -24,7 +24,15 @@
       "Bash(python -m pytest backtest/tests/test_scalper_trend_continuation.py backtest/tests/test_scalper_structure_filter.py backtest/tests/test_scalper_replay.py --tb=line)",
       "Bash(python -c \"from app import app; print\\('app imports ok'\\)\")",
       "Bash(python -m pytest backtest/tests/test_scalper_manual_orders.py --tb=short)",
-      "Bash(python -m pytest backtest/tests/ --tb=line -q)"
+      "Bash(python -m pytest backtest/tests/ --tb=line -q)",
+      "Bash(grep -nE \"^function \\\\\\\\\\\\$|^const \\\\\\\\\\\\$\" \"C:\\\\Users\\\\marti\\\\Desktop\\\\IBKR scanner\\\\.claude\\\\worktrees\\\\inspiring-golick-5130b4\\\\static\\\\app.js\")",
+      "Bash(python -c \"import market_news; print\\('OK'\\)\")",
+      "Bash(python -c \"import app; print\\('OK'\\)\")",
+      "Bash(python -c \"import market_news, app; print\\('OK'\\)\")",
+      "Bash(curl -s --max-time 3 http://localhost:11434/api/tags)",
+      "Bash(python -c \"import json,sys; d=json.load\\(sys.stdin\\); [print\\(m['name'], '-', m['details'].get\\('parameter_size','?'\\)\\) for m in d.get\\('models',[]\\)]\")",
+      "Bash(git add *)",
+      "Bash(git commit *)"
     ]
   }
 }

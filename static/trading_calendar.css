@@ -119,6 +119,19 @@
   color: var(--put, #fb7185);
 }
 
+.tc-day-return {
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.tc-day-return.pos {
+  color: var(--ok, #34d399);
+}
+
+.tc-day-return.neg {
+  color: var(--put, #fb7185);
+}
+
 .tc-day-n {
   font-size: 10px;
   color: #8f95a3;

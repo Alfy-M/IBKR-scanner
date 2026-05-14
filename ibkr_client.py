@@ -528,6 +528,13 @@ class IBKRClient:
         n_strike_candidates: int = 3,
         max_strike_drift_pct: float = 0.03,
         min_open_interest: int = 500,
+        selection_mode: str = "liquidity",
+        target_delta: float = 0.50,
+        max_spread_pct: Optional[float] = None,
+        max_spread_points: Optional[float] = None,
+        min_volume: int = 0,
+        delta_min: Optional[float] = None,
+        delta_max: Optional[float] = None,
     ) -> Optional[OptionSnapshot]:
         """Pick the expiry closest to ``dte_target`` (bounded by min/max),
         then select a near-ATM strike and return a :class:`OptionSnapshot`.
@@ -543,6 +550,11 @@ class IBKRClient:
         3. Otherwise, pick the one with the highest OI overall.
 
         Passing ``chain_params`` avoids re-fetching the chain structure.
+
+        ``selection_mode="delta"`` is intended for fast 0DTE scalping:
+        it probes the nearest strikes by true distance, keeps only
+        candidates that pass the supplied liquidity filters, and picks
+        the contract whose absolute delta is closest to ``target_delta``.
         """
         if chain_params is None:
             chain_params = await self.get_option_chain_params(contract)
@@ -594,6 +606,14 @@ class IBKRClient:
                 )
                 return None
 
+        selection_mode_norm = (selection_mode or "liquidity").strip().lower()
+        delta_selection = selection_mode_norm in {
+            "delta",
+            "delta_target",
+            "target_delta",
+            "delta_near_50",
+        }
+
         # ---- Strike shortlist ----
         # Build the list of strikes we're willing to probe. In
         # liquidity-aware mode we take the N strikes with the best
@@ -617,23 +637,29 @@ class IBKRClient:
                 if abs(float(s) - price) / max(price, 1e-9) <= drift_cap
             ]
 
-            # Roundness bonus scales with the underlying so a 0.5 % nudge
-            # on a $430 ETF is enough to prefer strike 430 over strike
-            # 433, but doesn't overpower a truly-at-the-money non-round
-            # strike on a cheap stock.
-            round5_bonus = 0.005 * price
-            round10_bonus = 0.010 * price
+            if delta_selection:
+                # For 0DTE scalping we want true near-the-money contracts.
+                # Do not let a round-number OI hub pull the selected put/call
+                # away from spot before delta is even evaluated.
+                in_range.sort(key=lambda s: abs(s - price))
+            else:
+                # Roundness bonus scales with the underlying so a 0.5 % nudge
+                # on a $430 ETF is enough to prefer strike 430 over strike
+                # 433, but doesn't overpower a truly-at-the-money non-round
+                # strike on a cheap stock.
+                round5_bonus = 0.005 * price
+                round10_bonus = 0.010 * price
 
-            def _round_key(s: float) -> float:
-                dist = abs(s - price)
-                # float-safe "is multiple of N" via round-trip compare
-                if abs(s - 10.0 * round(s / 10.0)) < 1e-3:
-                    return dist - round10_bonus
-                if abs(s - 5.0 * round(s / 5.0)) < 1e-3:
-                    return dist - round5_bonus
-                return dist
+                def _round_key(s: float) -> float:
+                    dist = abs(s - price)
+                    # float-safe "is multiple of N" via round-trip compare
+                    if abs(s - 10.0 * round(s / 10.0)) < 1e-3:
+                        return dist - round10_bonus
+                    if abs(s - 5.0 * round(s / 5.0)) < 1e-3:
+                        return dist - round5_bonus
+                    return dist
 
-            in_range.sort(key=_round_key)
+                in_range.sort(key=_round_key)
             shortlist = in_range[:n_probe]
             # Always include the single nearest strike — if nothing in
             # the drift budget qualified we still want a fallback.
@@ -687,8 +713,9 @@ class IBKRClient:
             snapshots.append((k, snap))
         else:
             log.info(
-                "%s %s: probing %d strikes for best liquidity: %s",
+                "%s %s: probing %d strikes for %s: %s",
                 contract.symbol, right, len(qualified_candidates),
+                "target delta" if delta_selection else "best liquidity",
                 [f"{k:g}" for k, _ in qualified_candidates],
             )
             results = await asyncio.gather(*[
@@ -715,8 +742,94 @@ class IBKRClient:
         def _oi(s: OptionSnapshot) -> int:
             return int(s.open_interest) if s.open_interest is not None else 0
 
+        def _vol(s: OptionSnapshot) -> int:
+            return int(s.volume) if s.volume is not None else 0
+
+        def _abs_delta(s: OptionSnapshot) -> Optional[float]:
+            if s.delta is None:
+                return None
+            return abs(float(s.delta))
+
+        def _spread_points(s: OptionSnapshot) -> Optional[float]:
+            if s.bid is None or s.ask is None:
+                return None
+            return float(s.ask) - float(s.bid)
+
+        def _pct_limit(v: Optional[float]) -> Optional[float]:
+            if v is None:
+                return None
+            v = float(v)
+            return v / 100.0 if v > 1.0 else v
+
+        def _passes_delta_selector_filters(s: OptionSnapshot) -> bool:
+            if int(min_open_interest) > 0 and _oi(s) < int(min_open_interest):
+                return False
+            if int(min_volume) > 0 and _vol(s) < int(min_volume):
+                return False
+            spread_limit = _pct_limit(max_spread_pct)
+            if (
+                spread_limit is not None
+                and s.spread_pct is not None
+                and s.spread_pct > spread_limit
+            ):
+                return False
+            point_limit = float(max_spread_points) if max_spread_points is not None else 0.0
+            sp = _spread_points(s)
+            if point_limit > 0 and sp is not None and sp > point_limit:
+                return False
+            d = _abs_delta(s)
+            if d is not None:
+                if delta_min is not None and d < float(delta_min):
+                    return False
+                if delta_max is not None and d > float(delta_max):
+                    return False
+            return True
+
+        best_k: Optional[float] = None
+        best_snap: Optional[OptionSnapshot] = None
+
+        if delta_selection:
+            eligible = [
+                (k, s) for k, s in tradable
+                if _passes_delta_selector_filters(s)
+            ]
+            with_delta = [(k, s) for k, s in eligible if _abs_delta(s) is not None]
+            if with_delta:
+                target = min(max(float(target_delta), 0.0), 1.0)
+                with_delta.sort(
+                    key=lambda ks: (
+                        abs(float(_abs_delta(ks[1]) or 0.0) - target),
+                        abs(ks[0] - float(underlying_price)),
+                        ks[1].spread_pct if ks[1].spread_pct is not None else 999.0,
+                        -_oi(ks[1]),
+                    )
+                )
+                best_k, best_snap = with_delta[0]
+                log.info(
+                    "%s %s: picked strike %g (delta %.2f, OI %d, vol %d, spread %s) "
+                    "closest to target delta %.2f",
+                    contract.symbol, right, best_k, _abs_delta(best_snap) or 0.0,
+                    _oi(best_snap), _vol(best_snap),
+                    f"{best_snap.spread_pct:.2%}" if best_snap.spread_pct is not None else "n/a",
+                    target,
+                )
+            elif eligible:
+                eligible.sort(key=lambda ks: abs(ks[0] - float(underlying_price)))
+                best_k, best_snap = eligible[0]
+                log.info(
+                    "%s %s: no usable delta in filtered candidates; picked nearest strike %g",
+                    contract.symbol, right, best_k,
+                )
+            else:
+                log.info(
+                    "%s %s: no candidates passed target-delta selector filters "
+                    "(min OI %d, min vol %d)",
+                    contract.symbol, right, int(min_open_interest), int(min_volume),
+                )
+                return None
+
         liquid = [(k, s) for k, s in tradable if _oi(s) >= int(min_open_interest)]
-        if liquid:
+        if best_snap is None and liquid:
             # Closest-to-ATM among those that meet the OI floor.
             liquid.sort(key=lambda ks: abs(ks[0] - float(underlying_price)))
             best_k, best_snap = liquid[0]
@@ -726,7 +839,7 @@ class IBKRClient:
                 abs(best_k - float(underlying_price)) / max(float(underlying_price), 1e-9) * 100,
                 int(min_open_interest),
             )
-        else:
+        elif best_snap is None:
             # Nothing meets the floor → take the highest-OI contract
             # in the drift budget. Fall back to closest-to-ATM as a
             # tie-break when OI is zero/unknown.
@@ -764,6 +877,80 @@ class IBKRClient:
                     strike, contract.symbol, drift_pct * 100, underlying_price,
                 )
         return best_snap
+
+    async def option_snapshot_for_strike(
+        self,
+        contract: Stock,
+        *,
+        underlying_price: float,
+        right: str,
+        strike: float,
+        dte_target: int = 0,
+        dte_min: int = 0,
+        dte_max: int = 1,
+        wait_seconds: float = 5.0,
+        chain_params: Optional[dict] = None,
+    ) -> Optional[OptionSnapshot]:
+        """Return a market snapshot for one explicit option strike.
+
+        This is used by the manual scalper UI. Automatic strategy
+        selection still goes through ``atm_option_snapshot`` so an
+        override cannot accidentally affect strategy modules.
+        """
+        if chain_params is None:
+            chain_params = await self.get_option_chain_params(contract)
+        if not chain_params:
+            return None
+
+        today = datetime.utcnow().date()
+
+        def _dte(yyyymmdd: str) -> int:
+            try:
+                d = datetime.strptime(yyyymmdd, "%Y%m%d").date()
+            except ValueError:
+                return -1
+            return (d - today).days
+
+        expiries = [(e, _dte(e)) for e in chain_params["expirations"]]
+        expiries = [(e, d) for e, d in expiries if dte_min <= d <= dte_max]
+        if not expiries:
+            return None
+        expiry, dte = min(expiries, key=lambda t: abs(t[1] - dte_target))
+
+        strike_f = float(strike)
+        option_right = str(right or "").strip().upper()
+        if option_right not in ("C", "P"):
+            return None
+
+        opt = Option(
+            contract.symbol,
+            expiry,
+            strike_f,
+            option_right,
+            "SMART",
+            tradingClass=chain_params.get("trading_class"),
+        )
+        opt.currency = "USD"
+        with suppress_error_codes(200):
+            try:
+                qualified = await self.ib.qualifyContractsAsync(opt)
+            except Exception as e:  # noqa: BLE001
+                log.debug(
+                    "Manual option strike qualify raised for %s %s %.2f%s: %s",
+                    contract.symbol, expiry, strike_f, option_right, e,
+                )
+                return None
+        if not qualified:
+            return None
+        return await self._quote_one_option(
+            qualified[0],
+            expiry,
+            dte,
+            option_right,
+            strike_f,
+            underlying_price,
+            wait_seconds,
+        )
 
     async def _quote_one_option(
         self,

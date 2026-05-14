@@ -71,9 +71,19 @@ class _FakeOrderStatus:
 class _FakeTrade:
     """Mimics enough of an ``ib_async.Trade`` for ``_close_at_market``."""
 
-    def __init__(self, status: str, filled: int = 0, avg: float = 0.0) -> None:
+    def __init__(
+        self,
+        status: str,
+        filled: int = 0,
+        avg: float = 0.0,
+        *,
+        log_message: Optional[str] = None,
+    ) -> None:
         self.orderStatus = _FakeOrderStatus(status, filled, avg)
         self.order = SimpleNamespace()
+        self.log = []
+        if log_message:
+            self.log.append(SimpleNamespace(errorCode=201, message=log_message))
 
 
 class _FakeIB:
@@ -98,11 +108,21 @@ class _FakeClient:
     def __init__(self) -> None:
         self.ib = _FakeIB()
         self._next_close_responses: deque = deque()
+        self._next_limit_responses: deque = deque()
         self.default_avg = 1.20
         self.placed_orders: list = []
 
     def set_close_response(self, status: str, filled: int, avg: float) -> None:
         self._next_close_responses.append((status, filled, avg))
+
+    def set_limit_response(
+        self,
+        status: str,
+        filled: int = 0,
+        avg: float = 0.0,
+        log_message: Optional[str] = None,
+    ) -> None:
+        self._next_limit_responses.append((status, filled, avg, log_message))
 
     def place_market(self, contract, action, qty, *, open_close=None):
         self.placed_orders.append(
@@ -119,6 +139,9 @@ class _FakeClient:
             {"contract": contract, "action": action, "qty": qty,
              "lim": limit_px}
         )
+        if self._next_limit_responses:
+            status, filled, avg, log_message = self._next_limit_responses.popleft()
+            return _FakeTrade(status, filled, avg, log_message=log_message)
         # Manual buy uses _buy_with_reprice — happy path means immediate
         # Filled at the requested limit price.
         return _FakeTrade("Filled", qty, limit_px)
@@ -160,8 +183,10 @@ def _cfg(**overrides) -> SimpleNamespace:
         scalper_max_risk_per_trade_usd=30.0,
         scalper_risk_sizing_fallback_delta=0.60,
         scalper_max_reprice_attempts=1,
+        scalper_entry_reprice_seconds=0.5,
         scalper_option_max_fill_wait_seconds=0.5,
         scalper_option_entry_limit_offset_cents=0.0,
+        scalper_manual_entry_price_mode="ask",
         scalper_option_max_chase_cents=10.0,
         scalper_option_max_spread_cents=0.10,
         scalper_option_max_spread_pct=0.10,
@@ -490,6 +515,78 @@ def test_update_position_levels_without_leg_updates_all_manual_contracts():
     assert pos.underlying_target1 == 399.25
 
 
+def test_update_position_levels_allows_long_profit_protecting_stop():
+    trader = _make_trader()
+    trader.feed.bars_5s.append(
+        Bar(ts=datetime(2026, 5, 4, 14, 36, tzinfo=ET),
+            open=401.0, high=401.0, low=401.0, close=401.0, volume=100)
+    )
+    pos = _make_position(trader, direction=Direction.LONG, right="C", qty=1)
+
+    result = trader.update_position_underlying_levels(
+        pos.id,
+        underlying_stop=400.50,
+        underlying_target1=401.50,
+    )
+
+    assert result["ok"] is True
+    assert pos.underlying_stop == 400.50
+
+
+def test_update_position_levels_rejects_long_stop_already_crossed():
+    trader = _make_trader()
+    trader.feed.bars_5s.append(
+        Bar(ts=datetime(2026, 5, 4, 14, 36, tzinfo=ET),
+            open=401.0, high=401.0, low=401.0, close=401.0, volume=100)
+    )
+    pos = _make_position(trader, direction=Direction.LONG, right="C", qty=1)
+
+    result = trader.update_position_underlying_levels(
+        pos.id,
+        underlying_stop=401.10,
+        underlying_target1=401.50,
+    )
+
+    assert result["ok"] is False
+    assert "below current SPY" in result["error"]
+
+
+def test_update_position_levels_allows_short_profit_protecting_stop():
+    trader = _make_trader()
+    trader.feed.bars_5s.append(
+        Bar(ts=datetime(2026, 5, 4, 14, 36, tzinfo=ET),
+            open=399.0, high=399.0, low=399.0, close=399.0, volume=100)
+    )
+    pos = _make_position(trader, direction=Direction.SHORT, right="P", qty=1)
+
+    result = trader.update_position_underlying_levels(
+        pos.id,
+        underlying_stop=399.50,
+        underlying_target1=398.50,
+    )
+
+    assert result["ok"] is True
+    assert pos.underlying_stop == 399.50
+
+
+def test_update_position_levels_rejects_short_stop_already_crossed():
+    trader = _make_trader()
+    trader.feed.bars_5s.append(
+        Bar(ts=datetime(2026, 5, 4, 14, 36, tzinfo=ET),
+            open=399.0, high=399.0, low=399.0, close=399.0, volume=100)
+    )
+    pos = _make_position(trader, direction=Direction.SHORT, right="P", qty=1)
+
+    result = trader.update_position_underlying_levels(
+        pos.id,
+        underlying_stop=398.90,
+        underlying_target1=398.50,
+    )
+
+    assert result["ok"] is False
+    assert "above current SPY" in result["error"]
+
+
 def test_update_position_trail_can_target_one_manual_contract_leg():
     trader = _make_trader()
     pos = _make_position(trader, direction=Direction.LONG, right="C", qty=2)
@@ -629,6 +726,46 @@ def test_manual_buy_level_points_widens_initial_stop_and_tp():
     pos = result["position"]
     assert abs(float(pos["underlying_stop"]) - (400.0 - 1.25)) < 1e-6
     assert abs(float(pos["underlying_target1"]) - (400.0 + 1.25)) < 1e-6
+
+
+def test_manual_buy_uses_ask_based_limit_when_configured():
+    trader = _make_trader(_cfg(scalper_option_entry_limit_offset_cents=0.02))
+    asyncio.run(trader.start())
+    snap = {"symbol": "SPY", "expiry": "20260507", "strike": 400.0,
+            "right": "C", "mid": 1.30, "bid": 1.28, "ask": 1.32}
+
+    result = asyncio.run(trader.manual_buy_option(
+        direction=Direction.LONG,
+        snapshot=snap,
+        quantity=1,
+        underlying_price=400.0,
+    ))
+
+    assert result["ok"] is True
+    assert trader.client.placed_orders[-1]["action"] == "BUY"
+    assert abs(trader.client.placed_orders[-1]["lim"] - 1.34) < 1e-6
+
+
+def test_manual_buy_inactive_order_surfaces_broker_reason():
+    trader = _make_trader()
+    asyncio.run(trader.start())
+    trader.client.set_limit_response(
+        "Inactive",
+        log_message="order rejected by broker",
+    )
+    snap = {"symbol": "SPY", "expiry": "20260507", "strike": 400.0,
+            "right": "C", "mid": 1.30, "bid": 1.28, "ask": 1.32}
+
+    result = asyncio.run(trader.manual_buy_option(
+        direction=Direction.LONG,
+        snapshot=snap,
+        quantity=1,
+        underlying_price=400.0,
+    ))
+
+    assert result["ok"] is False
+    assert "IBKR order inactive" in result["error"]
+    assert "order rejected by broker" in result["error"]
 
 
 def test_manual_buy_blocked_by_pyramid_guard():
