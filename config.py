@@ -190,6 +190,15 @@ class ScannerConfig:
     telegram_bot_token: str = _getenv("TELEGRAM_BOT_TOKEN", "")
     telegram_chat_id: str = _getenv("TELEGRAM_CHAT_ID", "")
 
+    # -------------------- Market-news relevancy scoring (Ollama) --------------
+    # When enabled, the /api/market-news endpoint asks a local Ollama model
+    # to rate each headline 0-100 for relevance to SPY day-trading. Falls
+    # back silently to the keyword heuristic if Ollama is unreachable.
+    news_relevancy_enabled: bool = _getbool("NEWS_RELEVANCY_ENABLED", True)
+    ollama_base_url: str = _getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    ollama_model: str = _getenv("OLLAMA_MODEL", "qwen2.5:3b")
+    ollama_timeout_s: float = float(_getenv("OLLAMA_TIMEOUT_S", "20"))
+
     # -------------------- Intraday trigger engine --------------------
     triggers_enabled: bool = _getbool("TRIGGERS_ENABLED", True)
     triggers_autostart: bool = _getbool("TRIGGERS_AUTOSTART", True)
@@ -617,9 +626,28 @@ class ScannerConfig:
     scalper_1m_backfill_enabled: bool = _getbool("SCALPER_1M_BACKFILL_ENABLED", True)
     scalper_1m_backfill_interval_seconds: float = _getfloat("SCALPER_1M_BACKFILL_INTERVAL_SECONDS", 20.0)
     scalper_1m_backfill_max_lookback_minutes: int = _getint("SCALPER_1M_BACKFILL_MAX_LOOKBACK_MINUTES", 45)
+    # Live 1m chart volume-by-price overlay. Tick prints update this in
+    # real time; cached 1m bars seed an approximate profile on restart.
+    scalper_volume_profile_enabled: bool = _getbool("SCALPER_VOLUME_PROFILE_ENABLED", True)
+    scalper_volume_profile_bin_size_points: float = _getfloat(
+        "SCALPER_VOLUME_PROFILE_BIN_SIZE_POINTS", 0.05
+    )
+    scalper_volume_profile_value_area_pct: float = _getfloat(
+        "SCALPER_VOLUME_PROFILE_VALUE_AREA_PCT", 0.70
+    )
+    scalper_volume_profile_rth_only: bool = _getbool(
+        "SCALPER_VOLUME_PROFILE_RTH_ONLY", True
+    )
+    scalper_volume_profile_fallback_to_chart_session: bool = _getbool(
+        "SCALPER_VOLUME_PROFILE_FALLBACK_TO_CHART_SESSION", True
+    )
+    scalper_volume_profile_seed_from_bars: bool = _getbool(
+        "SCALPER_VOLUME_PROFILE_SEED_FROM_BARS", True
+    )
+    scalper_volume_profile_max_bins: int = _getint("SCALPER_VOLUME_PROFILE_MAX_BINS", 180)
     # Time-of-day gate (RTH only, with first/last skip in minutes).
     scalper_rth_only: bool = _getbool("SCALPER_RTH_ONLY", True)
-    scalper_skip_first_n_minutes: int = _getint("SCALPER_SKIP_FIRST_N_MINUTES", 5)
+    scalper_skip_first_n_minutes: int = _getint("SCALPER_SKIP_FIRST_N_MINUTES", 0)
     scalper_skip_last_n_minutes: int = _getint("SCALPER_SKIP_LAST_N_MINUTES", 5)
 
     # --- Risk caps (alerts-only mode; PR3 will hook P&L caps too) ---
@@ -659,10 +687,24 @@ class ScannerConfig:
     scalper_option_min_open_interest: int = _getint("SCALPER_OPTION_MIN_OPEN_INTEREST", 100)
     scalper_option_delta_min: float = _getfloat("SCALPER_OPTION_DELTA_MIN", 0.0)
     scalper_option_delta_max: float = _getfloat("SCALPER_OPTION_DELTA_MAX", 1.0)
+    scalper_option_selection_mode: str = _getenv("SCALPER_OPTION_SELECTION_MODE", "delta")
+    scalper_option_target_delta: float = _getfloat("SCALPER_OPTION_TARGET_DELTA", 0.50)
+    scalper_option_strike_candidates: int = _getint("SCALPER_OPTION_STRIKE_CANDIDATES", 6)
+    scalper_option_max_strike_drift_pct: float = _getfloat(
+        "SCALPER_OPTION_MAX_STRIKE_DRIFT_PCT",
+        0.01,
+    )
 
     # --- PR3 paper-trader ---
     # Master switch — alerts only when False, real (paper) orders when True.
     scalper_trade_enabled: bool = _getbool("SCALPER_TRADE_ENABLED", False)
+    # Graceful app shutdown policy. When False, open IBKR option
+    # positions are left untouched if FastAPI/TWS client is stopped.
+    # App-managed SL/TP/trailing will be inactive until the app is
+    # restarted, so use broker-side/manual monitoring for real money.
+    scalper_close_positions_on_shutdown: bool = _getbool(
+        "SCALPER_CLOSE_POSITIONS_ON_SHUTDOWN", False
+    )
     # Default contract qty per fire.
     scalper_trade_qty: int = _getint("SCALPER_TRADE_QTY", 1)
     # Risk-based sizing for scalps. When enabled and option delta is
@@ -675,6 +717,12 @@ class ScannerConfig:
     # Manual chart BUY qty cap (independent of ``scalper_max_trade_contracts``).
     scalper_manual_max_trade_contracts: int = _getint(
         "SCALPER_MANUAL_MAX_TRADE_CONTRACTS", 10
+    )
+    scalper_manual_strike_picker_count: int = _getint(
+        "SCALPER_MANUAL_STRIKE_PICKER_COUNT", 31
+    )
+    scalper_manual_strike_picker_max_drift_pct: float = _getfloat(
+        "SCALPER_MANUAL_STRIKE_PICKER_MAX_DRIFT_PCT", 0.03
     )
     # Manual chart BUY: initial SPY stop / TP are entry ± this many points.
     # Must not be 0 — placing both at entry makes the next 5s bar hit the stop immediately.
@@ -706,12 +754,15 @@ class ScannerConfig:
         "SCALPER_MANUAL_FLATTEN_ON_ENGINE_ERROR", False,
     )
     scalper_risk_sizing_fallback_delta: float = _getfloat("SCALPER_RISK_SIZING_FALLBACK_DELTA", 0.60)
-    # Limit-at-mid reprice loop. After ``entry_reprice_seconds`` without
-    # a fill we cancel and post a new limit at the fresh mid; up to
-    # ``max_reprice_attempts`` total before giving up.
-    scalper_entry_reprice_seconds: float = _getfloat("SCALPER_ENTRY_REPRICE_SECONDS", 3.0)
-    scalper_max_reprice_attempts: int = _getint("SCALPER_MAX_REPRICE_ATTEMPTS", 3)
-    scalper_option_entry_limit_offset_cents: float = _getfloat("SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS", 0.01)
+    # Limit reprice loop. Automated entries default to mid+offset; manual
+    # chart buys can use an ask-based marketable limit via
+    # SCALPER_MANUAL_ENTRY_PRICE_MODE=ask.
+    scalper_entry_reprice_seconds: float = _getfloat("SCALPER_ENTRY_REPRICE_SECONDS", 2.0)
+    scalper_max_reprice_attempts: int = _getint("SCALPER_MAX_REPRICE_ATTEMPTS", 4)
+    scalper_option_entry_limit_offset_cents: float = _getfloat("SCALPER_OPTION_ENTRY_LIMIT_OFFSET_CENTS", 0.02)
+    scalper_manual_entry_price_mode: str = _getenv(
+        "SCALPER_MANUAL_ENTRY_PRICE_MODE", "ask"
+    )
     scalper_option_max_fill_wait_seconds: float = _getfloat("SCALPER_OPTION_MAX_FILL_WAIT_SECONDS", 2.0)
     # How long the trader waits for a market-close fill before giving
     # up. On timeout the order is cancelled and the position state is
@@ -720,6 +771,23 @@ class ScannerConfig:
     # closes will surface the unfilled status to the API caller.
     scalper_close_fill_timeout_seconds: float = _getfloat(
         "SCALPER_CLOSE_FILL_TIMEOUT_SECONDS", 5.0,
+    )
+    # Underlying-led SL/TP confirmation modes:
+    # - "touch": legacy behavior, a 5s high/low touch fires the exit.
+    # - "close": safer behavior, the 5s close must confirm beyond the level.
+    # ``SCALPER_UNDERLYING_EXIT_TRIGGER_MODE`` is kept as a back-compat
+    # default. New configs can split stops and targets independently.
+    scalper_underlying_exit_trigger_mode: str = _getenv(
+        "SCALPER_UNDERLYING_EXIT_TRIGGER_MODE",
+        "touch",
+    )
+    scalper_underlying_stop_trigger_mode: str = _getenv(
+        "SCALPER_UNDERLYING_STOP_TRIGGER_MODE",
+        scalper_underlying_exit_trigger_mode,
+    )
+    scalper_underlying_target_trigger_mode: str = _getenv(
+        "SCALPER_UNDERLYING_TARGET_TRIGGER_MODE",
+        "touch",
     )
 
     # ----- Fibonacci retracement overlay on the live 1m chart -----

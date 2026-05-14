@@ -271,6 +271,12 @@
               <option value="C">Call</option>
               <option value="P">Put</option>
             </select>
+            <label class="scalp-manual-field scalp-manual-strike-field" title="Manual override for the option strike. Auto keeps the engine's normal option picker.">
+              Strike
+              <select id="scalpManualStrike" aria-label="Manual option strike">
+                <option value="">Auto</option>
+              </select>
+            </label>
             <label class="scalp-checkbox" title="When checked, the stop can tighten on 5s swing highs/lows after T1 (like auto signals).">
               <input type="checkbox" id="scalpManualTrailSwings" class="scalp-checkbox-input" />
               <span class="scalp-checkbox-text">Trail after TP</span>
@@ -319,6 +325,7 @@
         </aside>
         <div class="scalp-chart-plot">
           <div id="scalpLiveChart" class="td-chart scalp-live-chart-box"></div>
+          <canvas id="scalpVolumeProfileOverlay" class="scalp-volume-profile-overlay" aria-hidden="true"></canvas>
           <div id="scalpChartEmpty" class="scalp-chart-empty">
             <strong>Waiting for closed 1m bars</strong>
             <span>The chart will populate after the scalper receives or seeds SPY 1-minute candles.</span>
@@ -331,11 +338,64 @@
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-ema9"></span>EMA 9</span>
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-ema21"></span>EMA 21</span>
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-fib"></span>Fib 5m / 15m</span>
+        <span class="td-legend-item"><span class="td-leg-sw scalp-leg-volume-profile"></span>Volume profile</span>
         <span class="td-legend-item"><span class="td-leg-sw td-leg-atr"></span>ATR(14)</span>
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-adx"></span>ADX(14)</span>
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-buy"></span>Buy signal</span>
         <span class="td-legend-item"><span class="td-leg-sw scalp-leg-short"></span>Short signal</span>
       </div>
+    </div>
+  </section>
+
+  <section class="market-news" id="marketNewsPanel" aria-label="Market news and sentiment">
+    <div class="mn-head">
+      <div class="mn-title">
+        <strong>Market pulse</strong>
+        <small id="mnSubtitle">loading…</small>
+      </div>
+      <div class="mn-actions">
+        <span id="mnSources" class="mn-sources muted small"></span>
+        <button id="mnRefreshBtn" class="btn ghost small">Refresh</button>
+      </div>
+    </div>
+
+    <div class="mn-summary">
+      <div class="mn-card">
+        <span class="mn-card-label">SPY today</span>
+        <div class="mn-spy">
+          <span id="mnSpyPrice" class="mn-spy-price">—</span>
+          <span id="mnSpyChange" class="mn-spy-change">—</span>
+        </div>
+        <div id="mnSpyRange" class="mn-spy-range muted small">—</div>
+      </div>
+      <div class="mn-card">
+        <span class="mn-card-label">Sentiment</span>
+        <div class="mn-sentiment">
+          <span id="mnSentPill" class="mn-sent-pill neutral">—</span>
+          <span id="mnSentScore" class="mn-sent-score muted small">—</span>
+        </div>
+        <div id="mnSentBreakdown" class="muted small">—</div>
+      </div>
+      <div class="mn-card mn-card-wide">
+        <span class="mn-card-label">Today's economic events (USD)</span>
+        <div id="mnCalendar" class="mn-calendar">
+          <div class="mn-empty muted small">No high-impact USD releases scheduled today.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="mn-headlines">
+      <h4>
+        Market headlines <small id="mnHeadlinesCount">0</small>
+        <span class="mn-headlines-filter muted small">
+          Min relevancy
+          <input id="mnRelMin" type="range" min="0" max="90" step="5" value="0" />
+          <span id="mnRelMinLabel">0</span>
+        </span>
+      </h4>
+      <ul id="mnHeadlinesList" class="mn-headlines-list">
+        <li class="mn-empty muted small">Loading…</li>
+      </ul>
     </div>
   </section>
 

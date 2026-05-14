@@ -25,6 +25,8 @@ const state = {
   scalperPositionsPoll: null,
   scalperTestOrderBusy: false,
   scalperManualOrderBusy: false,
+  scalperManualStrikeRefreshAt: 0,
+  scalperManualStrikePoll: null,
   scalperStrategyBusy: new Set(),
   scalperChartPoll: null,
   scalperChart: null,
@@ -39,6 +41,7 @@ const state = {
   scalperChartTpSlHandles: null,
   scalperChartOrderHandles: null,
   scalperChartFibHandles: null,
+  scalperVolumeProfilePayload: null,
   scalper1mHyst: null,
   scalperChartOrderPlan: { entry: null, sl: null, tp: null },
   scalperPendingLimitOrders: [],
@@ -1936,6 +1939,21 @@ function scalpEstLineBit(est) {
   return ` | est ${fmt.signedUsd(est.pnl)} @ ${fmt.usd(est.projectedExit)}`;
 }
 
+function scalpLineRiskRewardBit(kind, est, points = null) {
+  const isStop = kind === "sl";
+  if (est && Number.isFinite(est.pnl)) {
+    const label = isStop
+      ? est.pnl >= 0 ? "lock" : "risk"
+      : "reward";
+    return ` | ${label} ${fmt.signedUsd(est.pnl)} @ ${fmt.usd(est.projectedExit)}`;
+  }
+  const pts = Number(points);
+  if (Number.isFinite(pts) && pts > 0) {
+    return ` | ${isStop ? "risk" : "reward"} ${fmt.num(pts)} SPY`;
+  }
+  return "";
+}
+
 /** Stable id for API + chart lines (JSON uses ``id``). */
 function scalpPositionId(p) {
   const id = p?.id ?? p?.position_id;
@@ -2447,15 +2465,23 @@ function initScalperLiveChart() {
   el.addEventListener("wheel", lockChartRange, { passive: true });
   el.addEventListener("touchstart", lockChartRange, { passive: true });
   chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-    if (state.scalperChartProgrammaticRange || !range) return;
-    state.scalperChartVisibleLogicalRange = {
-      from: Number(range.from),
-      to: Number(range.to),
-    };
+    if (!state.scalperChartProgrammaticRange && range) {
+      state.scalperChartVisibleLogicalRange = {
+        from: Number(range.from),
+        to: Number(range.to),
+      };
+    }
+    requestAnimationFrame(() => drawScalpVolumeProfile(state.scalperVolumeProfilePayload));
   });
 
   state.scalperChart = chart;
   state.scalperChartSeries = { candle, vwapSession, vwap, upper, lower, ema9, ema21, atr, adx, volume };
+  if (!state._scalpVolumeProfileResizeBound) {
+    state._scalpVolumeProfileResizeBound = true;
+    window.addEventListener("resize", () => {
+      requestAnimationFrame(() => drawScalpVolumeProfile(state.scalperVolumeProfilePayload));
+    });
+  }
   if (!state._scalpCrosshairBound) {
     state._scalpCrosshairBound = true;
     chart.subscribeCrosshairMove((param) => {
@@ -2674,6 +2700,48 @@ function scalpChartOrderPlanValidation() {
   return { ok: true, entry, sl, tp, side };
 }
 
+function scalpPlanSide(value = null) {
+  const raw = value == null ? $("#scalpManualSide")?.value : value;
+  const upper = String(raw || "C").toUpperCase();
+  return upper === "P" || upper === "PUT" || upper === "SHORT" ? "P" : "C";
+}
+
+function scalpPlanRiskRewardParts(entry, sl, tp, side = null) {
+  const e = Number(entry);
+  const s = Number(sl);
+  const t = Number(tp);
+  const isPut = scalpPlanSide(side) === "P";
+  const riskPts = Number.isFinite(e) && Number.isFinite(s)
+    ? (isPut ? s - e : e - s)
+    : NaN;
+  const rewardPts = Number.isFinite(e) && Number.isFinite(t)
+    ? (isPut ? e - t : t - e)
+    : NaN;
+  const riskOk = Number.isFinite(riskPts) && riskPts > 0;
+  const rewardOk = Number.isFinite(rewardPts) && rewardPts > 0;
+  return {
+    side: isPut ? "P" : "C",
+    riskPts,
+    rewardPts,
+    riskOk,
+    rewardOk,
+    rrStr: riskOk && rewardOk ? `1:${(rewardPts / riskPts).toFixed(2)}` : "",
+  };
+}
+
+function scalpPlanLineRiskRewardBit(kind, rr) {
+  if (!rr) return "";
+  const parts = [];
+  if ((kind === "entry" || kind === "sl") && rr.riskOk) {
+    parts.push(`risk ${fmt.num(rr.riskPts)} SPY`);
+  }
+  if ((kind === "entry" || kind === "tp") && rr.rewardOk) {
+    parts.push(`reward ${fmt.num(rr.rewardPts)} SPY`);
+  }
+  if (rr.rrStr) parts.push(`R:R ${rr.rrStr}`);
+  return parts.length ? ` | ${parts.join(" | ")}` : "";
+}
+
 function clearScalpChartOrderPlan() {
   state.scalperChartLevelMode = null;
   state.scalperChartOrderPlan = { entry: null, sl: null, tp: null };
@@ -2692,6 +2760,7 @@ async function placeScalpChartLimitOrder() {
   state.scalperManualOrderBusy = true;
   renderScalperManualOrderStatus("Placing limit trigger...");
   try {
+    const strike = scalpManualStrikeOverride();
     const res = await fetch("/api/scalper/manual-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2704,6 +2773,7 @@ async function placeScalpChartLimitOrder() {
         entry_underlying_price: v.entry,
         underlying_stop: v.sl,
         underlying_target1: v.tp,
+        ...(strike != null ? { strike_override: strike } : {}),
       }),
     });
     const payload = await res.json().catch(async () => ({
@@ -2814,41 +2884,52 @@ function syncScalpChartOrderLines() {
   };
 
   const plan = state.scalperChartOrderPlan || {};
+  const planSide = scalpPlanSide();
+  const planLabel = planSide === "P" ? "PUT" : "CALL";
+  const planRr = scalpPlanRiskRewardParts(plan.entry, plan.sl, plan.tp, planSide);
   upsert("plan:entry", plan.entry, {
     color: "rgba(56,189,248,0.95)",
     lineStyle: LightweightCharts.LineStyle.Solid,
-    title: "Plan entry",
+    title: `Plan entry ${planLabel}${scalpPlanLineRiskRewardBit("entry", planRr)}`,
   });
   upsert("plan:sl", plan.sl, {
     color: "rgba(248,113,113,0.9)",
     lineStyle: LightweightCharts.LineStyle.Dashed,
-    title: "Plan SL",
+    title: `Plan SL ${planLabel}${scalpPlanLineRiskRewardBit("sl", planRr)}`,
   });
   upsert("plan:tp", plan.tp, {
     color: "rgba(52,211,153,0.9)",
     lineStyle: LightweightCharts.LineStyle.Dotted,
-    title: "Plan TP",
+    title: `Plan TP ${planLabel}${scalpPlanLineRiskRewardBit("tp", planRr)}`,
   });
 
   (state.scalperPendingLimitOrders || []).forEach((o) => {
     const id = String(o.id || "");
     if (!id) return;
-    const label = `${o.right || ""} ${o.direction || ""}`.trim();
+    const strike = Number(o.strike_override);
+    const strikeBit = Number.isFinite(strike) ? `${scalpStrikeText(strike)}` : "";
+    const label = `${strikeBit}${o.right || ""} ${o.direction || ""}`.trim();
+    const pendingRr = scalpPlanRiskRewardParts(
+      o.entry_underlying_price,
+      o.underlying_stop,
+      o.underlying_target1,
+      o.right,
+    );
     upsert(`pending:${id}:entry`, o.entry_underlying_price, {
       color: "rgba(14,165,233,0.95)",
       lineStyle: LightweightCharts.LineStyle.Solid,
-      title: `Limit ${label}`,
+      title: `Limit ${label}${scalpPlanLineRiskRewardBit("entry", pendingRr)}`,
     });
     upsert(`pending:${id}:sl`, o.underlying_stop, {
       color: "rgba(239,68,68,0.9)",
       lineStyle: LightweightCharts.LineStyle.Dashed,
-      title: `Limit SL ${label}`,
+      title: `Limit SL ${label}${scalpPlanLineRiskRewardBit("sl", pendingRr)}`,
       lineWidth: 1,
     });
     upsert(`pending:${id}:tp`, o.underlying_target1, {
       color: "rgba(34,197,94,0.9)",
       lineStyle: LightweightCharts.LineStyle.Dotted,
-      title: `Limit TP ${label}`,
+      title: `Limit TP ${label}${scalpPlanLineRiskRewardBit("tp", pendingRr)}`,
       lineWidth: 1,
     });
   });
@@ -2900,17 +2981,9 @@ function syncScalpChartTpSlLines(open) {
     const estSl = scalpEstOptionPnlAtUnderlying(p, stop);
     const estTp = scalpEstOptionPnlAtUnderlying(p, tp);
     const rr = scalpRiskRewardParts(p);
-    const rrSuffix = rr.rrStr ? ` · ${rr.rrStr}` : "";
-    const slEstBit =
-      Number.isFinite(stop) && estSl != null && Number.isFinite(estSl)
-        ? ` · ${fmt.signedUsd(estSl)}`
-        : "";
-    const tpEstBit =
-      Number.isFinite(tp) && estTp != null && Number.isFinite(estTp)
-        ? ` · ${fmt.signedUsd(estTp)}`
-        : "";
-    const slTitle = `SL ${lab}${Number.isFinite(stop) ? scalpEstLineBit(estSl) : ""}${rrSuffix}`;
-    const tpTitle = `TP ${lab}${Number.isFinite(tp) ? scalpEstLineBit(estTp) : ""}${rrSuffix}`;
+    const rrLabelSuffix = rr.rrStr ? ` | R:R ${rr.rrStr}` : "";
+    const slTitle = `SL ${lab}${Number.isFinite(stop) ? scalpLineRiskRewardBit("sl", estSl, rr.riskPts) : ""}${rrLabelSuffix}`;
+    const tpTitle = `TP ${lab}${Number.isFinite(tp) ? scalpLineRiskRewardBit("tp", estTp, rr.rewardPts) : ""}${rrLabelSuffix}`;
     const entryTitle = Number.isFinite(entryPx)
       ? `Entry ${lab} @ ${fmt.num(entryPx)}`
       : `Entry ${lab}`;
@@ -2987,17 +3060,9 @@ function syncScalpChartTpSlLines(open) {
       const legEstSl = scalpEstOptionPnlAtUnderlying(p, legStop, legQty, leg.realized_pnl_usd);
       const legEstTp = scalpEstOptionPnlAtUnderlying(p, legTp, legQty, leg.realized_pnl_usd);
       const legRr = scalpRiskRewardParts(p, legStop, legTp);
-      const legRrSuffix = legRr.rrStr ? ` · ${legRr.rrStr}` : "";
-      const legSlEstBit =
-        Number.isFinite(legStop) && legEstSl != null && Number.isFinite(legEstSl)
-          ? ` · ${fmt.signedUsd(legEstSl)}`
-          : "";
-      const legTpEstBit =
-        Number.isFinite(legTp) && legEstTp != null && Number.isFinite(legEstTp)
-          ? ` · ${fmt.signedUsd(legEstTp)}`
-          : "";
-      const legSlTitle = `SL ${legLab}${legTrailBit}${Number.isFinite(legStop) ? scalpEstLineBit(legEstSl) : ""}${legRrSuffix}`;
-      const legTpTitle = `TP ${legLab}${legTrailBit}${Number.isFinite(legTp) ? scalpEstLineBit(legEstTp) : ""}${legRrSuffix}`;
+      const legRrLabelSuffix = legRr.rrStr ? ` | R:R ${legRr.rrStr}` : "";
+      const legSlTitle = `SL ${legLab}${legTrailBit}${Number.isFinite(legStop) ? scalpLineRiskRewardBit("sl", legEstSl, legRr.riskPts) : ""}${legRrLabelSuffix}`;
+      const legTpTitle = `TP ${legLab}${legTrailBit}${Number.isFinite(legTp) ? scalpLineRiskRewardBit("tp", legEstTp, legRr.rewardPts) : ""}${legRrLabelSuffix}`;
       if (Number.isFinite(legStop)) {
         if (!lh.sl) {
           lh.sl = candle.createPriceLine({
@@ -3158,6 +3223,117 @@ function syncScalpChartFibLines(fib) {
       delete handles[key];
     }
   });
+}
+
+function clearScalpVolumeProfile() {
+  const canvas = $("#scalpVolumeProfileOverlay");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width || 0, canvas.height || 0);
+}
+
+function scalpVolumeProfileMetaText(profile) {
+  if (!profile?.enabled) return "";
+  if (!profile.ready) return " | VP building";
+  const poc = profile.poc == null ? "-" : fmt.num(profile.poc);
+  const val = profile.val == null ? "-" : fmt.num(profile.val);
+  const vah = profile.vah == null ? "-" : fmt.num(profile.vah);
+  const src = profile.source ? ` ${String(profile.source).slice(0, 12)}` : "";
+  return ` | VP POC ${poc} VA ${val}-${vah}${src}`;
+}
+
+function drawScalpVolumeProfile(profile) {
+  const canvas = $("#scalpVolumeProfileOverlay");
+  const plot = canvas?.parentElement;
+  const candle = state.scalperChartSeries?.candle;
+  if (!canvas || !plot || !candle) return;
+
+  const cssW = Math.max(0, Math.floor(plot.clientWidth || 0));
+  const cssH = Math.max(0, Math.floor(plot.clientHeight || 0));
+  const dpr = Math.max(window.devicePixelRatio || 1, 1);
+  if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
+    canvas.width = Math.floor(cssW * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
+  }
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  if (!profile?.enabled || !profile.ready || !Array.isArray(profile.bins) || !profile.bins.length) {
+    return;
+  }
+
+  const bins = profile.bins
+    .map((b) => ({
+      price: Number(b.price),
+      volume: Number(b.volume || 0),
+      pct: Math.max(0, Math.min(1, Number(b.pct || 0))),
+    }))
+    .filter((b) => Number.isFinite(b.price) && Number.isFinite(b.volume) && b.volume > 0)
+    .sort((a, b) => a.price - b.price);
+  if (!bins.length) return;
+
+  const leftPad = 12;
+  const maxWidth = Math.min(145, Math.max(58, cssW * 0.20));
+  const xBase = leftPad;
+  const binSize = Math.max(Number(profile.bin_size || 0.05), 0.01);
+  const poc = Number(profile.poc);
+  const val = Number(profile.val);
+  const vah = Number(profile.vah);
+  const valueAreaLo = Math.min(val, vah);
+  const valueAreaHi = Math.max(val, vah);
+
+  const priceToY = (price) => {
+    const y = candle.priceToCoordinate(price);
+    const n = Number(y);
+    return Number.isFinite(n) ? n : null;
+  };
+  const lineForPrice = (price, color, label) => {
+    const y = priceToY(price);
+    if (y == null || y < 0 || y > cssH) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.setLineDash(label === "POC" ? [] : [4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(xBase, y);
+    ctx.lineTo(Math.min(cssW - 92, xBase + maxWidth + 22), y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    ctx.font = "10px JetBrains Mono, ui-monospace, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, Math.min(cssW - 118, xBase + maxWidth + 28), y);
+    ctx.restore();
+  };
+
+  bins.forEach((bin) => {
+    const y = priceToY(bin.price);
+    if (y == null || y < -12 || y > cssH + 12) return;
+    const y2 = priceToY(bin.price + binSize);
+    const h = Math.max(2, Math.min(10, Math.abs((y2 ?? y - 4) - y) * 0.88 || 4));
+    const width = Math.max(1, bin.pct * maxWidth);
+    const inValueArea = Number.isFinite(valueAreaLo)
+      && Number.isFinite(valueAreaHi)
+      && bin.price >= valueAreaLo
+      && bin.price <= valueAreaHi;
+    const isPoc = Number.isFinite(poc) && Math.abs(bin.price - poc) <= binSize / 2;
+    ctx.fillStyle = isPoc
+      ? "rgba(250,204,21,0.52)"
+      : inValueArea
+        ? "rgba(56,189,248,0.24)"
+        : "rgba(148,163,184,0.16)";
+    ctx.fillRect(xBase, y - h / 2, width, h);
+  });
+
+  if (Number.isFinite(val)) lineForPrice(val, "rgba(56,189,248,0.55)", "VAL");
+  if (Number.isFinite(vah)) lineForPrice(vah, "rgba(56,189,248,0.55)", "VAH");
+  if (Number.isFinite(poc)) lineForPrice(poc, "rgba(250,204,21,0.82)", "POC");
 }
 
 function scalpFibMetaText(fib) {
@@ -4018,6 +4194,8 @@ function renderScalperLiveChart(payload) {
     state.scalperChartBarCount = 0;
     state.scalpChartSpyExtents = null;
     syncScalpChartFibLines(null);
+    state.scalperVolumeProfilePayload = null;
+    clearScalpVolumeProfile();
     if (empty) empty.hidden = false;
     $("#scalpChartMeta").textContent = payload?.enabled === false
       ? "scalper disabled"
@@ -4098,13 +4276,15 @@ function renderScalperLiveChart(payload) {
     state.scalperPendingLimitOrders = payload.pending_manual_limits;
   }
   syncScalpChartFibLines(fib);
+  state.scalperVolumeProfilePayload = payload?.volume_profile || null;
   const fibText = scalpFibMetaText(fib);
+  const vpText = scalpVolumeProfileMetaText(state.scalperVolumeProfilePayload);
   const sessHint = payload?.chart_extended_hours === false ? " | chart RTH only" : " | chart incl. extended hrs";
 
   const vwRth = latest.vwap != null ? fmt.num(latest.vwap) : "-";
   const vwSess = latest.vwap_session != null ? fmt.num(latest.vwap_session) : "-";
   const latestAdxText = latest.adx != null ? ` | ADX ${fmt.num(latest.adx, 1)}` : " | ADX building";
-  $("#scalpChartMeta").textContent = `${bars.length} bars | ${liveText} | last ${fmt.num(latest.close)} | VWAP RTH ${vwRth} · sess ${vwSess} | ATR ${fmt.num(latest.atr)} | ${slopeText}${repairText}${fibText}${sessHint}`;
+  $("#scalpChartMeta").textContent = `${bars.length} bars | ${liveText} | last ${fmt.num(latest.close)} | VWAP RTH ${vwRth} · sess ${vwSess} | ATR ${fmt.num(latest.atr)} | ${slopeText}${repairText}${fibText}${vpText}${sessHint}`;
 
   if ($("#scalpChartMeta")) $("#scalpChartMeta").textContent += latestAdxText;
 
@@ -4121,6 +4301,7 @@ function renderScalperLiveChart(payload) {
   state.scalperChartBarCount = bars.length;
   syncScalpChartTpSlLines(state.scalperOpenPositions || []);
   syncScalpChartOrderLines();
+  requestAnimationFrame(() => drawScalpVolumeProfile(state.scalperVolumeProfilePayload));
 }
 
 async function refreshScalperLiveChart() {
@@ -4131,6 +4312,8 @@ async function refreshScalperLiveChart() {
   } catch (e) {
     $("#scalpChartMeta").textContent = `chart unavailable: ${String(e?.message || e).slice(0, 80)}`;
     renderScalpChartTrend([], { latest_is_forming: false });
+    state.scalperVolumeProfilePayload = null;
+    clearScalpVolumeProfile();
   }
 }
 
@@ -4281,11 +4464,77 @@ function scalpManualLevelPoints() {
   return Math.min(n, 50);
 }
 
+function scalpManualStrikeOverride() {
+  const raw = String($("#scalpManualStrike")?.value ?? "").trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function scalpStrikeText(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "-";
+  return fmt.num(n, Math.abs(n - Math.round(n)) < 1e-9 ? 0 : 1);
+}
+
+async function refreshScalperManualStrikeChoices(force = false) {
+  const sel = $("#scalpManualStrike");
+  if (!sel) return;
+  const now = Date.now();
+  if (!force && now - Number(state.scalperManualStrikeRefreshAt || 0) < 15000) {
+    return;
+  }
+  state.scalperManualStrikeRefreshAt = now;
+  const side = $("#scalpManualSide")?.value || "C";
+  const prev = sel.value;
+  sel.disabled = true;
+  sel.innerHTML = '<option value="">Loading...</option>';
+  try {
+    const res = await fetch(`/api/scalper/manual-strikes?side=${encodeURIComponent(side)}`, {
+      cache: "no-store",
+    });
+    const payload = await res.json().catch(async () => ({
+      ok: false,
+      error: await res.text(),
+    }));
+    if (!res.ok || !payload.ok) {
+      throw new Error(payload?.error || payload?.detail || res.statusText);
+    }
+    const auto = document.createElement("option");
+    auto.value = "";
+    const autoStrike = Number(payload.auto_strike);
+    auto.textContent = Number.isFinite(autoStrike)
+      ? `Auto (${fmt.num(autoStrike, 0)})`
+      : "Auto";
+    sel.innerHTML = "";
+    sel.appendChild(auto);
+    (payload.strikes || []).forEach((strike) => {
+      const n = Number(strike);
+      if (!Number.isFinite(n)) return;
+      const opt = document.createElement("option");
+      opt.value = String(n);
+      opt.textContent = scalpStrikeText(n);
+      sel.appendChild(opt);
+    });
+    const stillExists = Array.from(sel.options).some((opt) => opt.value === prev);
+    sel.value = stillExists ? prev : "";
+    const expiry = payload.expiry ? ` exp ${payload.expiry}` : "";
+    const spot = Number(payload.underlying_price);
+    sel.title = `Manual strike override${expiry}${Number.isFinite(spot) ? ` | SPY ${fmt.num(spot)}` : ""}`;
+  } catch (e) {
+    sel.innerHTML = '<option value="">Auto</option>';
+    sel.title = String(e?.message || e);
+  } finally {
+    sel.disabled = false;
+  }
+}
+
 function scalpManualOrderSummary(payload) {
   if (!payload?.ok) return payload?.error || "order rejected";
   if (payload.action === "PLACE_LIMIT") {
     const o = payload.order || {};
-    return `Limit armed ${o.direction || ""} ${o.right || ""} @ SPY ${fmt.num(o.entry_underlying_price)}`;
+    const strike = o.strike_override == null ? "auto" : scalpStrikeText(o.strike_override);
+    return `Limit armed ${o.direction || ""} ${o.right || ""} ${strike} @ SPY ${fmt.num(o.entry_underlying_price)}`;
   }
   if (payload.action === "BUY") {
     const pos = payload.position || {};
@@ -4313,6 +4562,7 @@ async function sendScalperManualOrder(action) {
   renderScalperManualOrderStatus(action === "BUY" ? "Buying..." : "Selling...");
   try {
     const lp = action === "BUY" ? scalpManualLevelPoints() : undefined;
+    const strike = action === "BUY" ? scalpManualStrikeOverride() : undefined;
     const res = await fetch("/api/scalper/manual-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -4322,6 +4572,7 @@ async function sendScalperManualOrder(action) {
         quantity: qty,
         trail_sl: action === "BUY" ? Boolean($("#scalpManualTrailSwings")?.checked) : false,
         ...(lp != null ? { level_points: lp } : {}),
+        ...(strike != null ? { strike_override: strike } : {}),
       }),
     });
     const payload = await res.json().catch(async () => ({
@@ -4353,9 +4604,14 @@ async function startScalperMonitorPolling() {
   if (state.scalperPoll) return;
   await refreshScalperMonitor();
   await refreshScalperLiveChart();
+  await refreshScalperManualStrikeChoices(true);
   state.scalperPoll = setInterval(refreshScalperMonitor, 5000);
   state.scalperPositionsPoll = setInterval(refreshScalperPositionsFast, 500);
   state.scalperChartPoll = setInterval(refreshScalperLiveChart, 500);
+  state.scalperManualStrikePoll = setInterval(
+    () => refreshScalperManualStrikeChoices(false),
+    15000,
+  );
 }
 
 async function triggerAction(path) {
@@ -4471,6 +4727,12 @@ $("#scalpChartTrailSwingsPos")?.addEventListener("change", (e) => {
 $("#scalpTestOrderBtn")?.addEventListener("click", sendScalperTestOrder);
 $("#scalpManualBuyBtn")?.addEventListener("click", () => sendScalperManualOrder("BUY"));
 $("#scalpManualSellBtn")?.addEventListener("click", () => sendScalperManualOrder("SELL"));
+$("#scalpManualSide")?.addEventListener("change", () => {
+  const sel = $("#scalpManualStrike");
+  if (sel) sel.value = "";
+  refreshScalperManualStrikeChoices(true);
+  syncScalpChartOrderLines();
+});
 $("#scalpChartSetEntryBtn")?.addEventListener("click", () => setScalpChartOrderMode("entry"));
 $("#scalpChartPlanSlBtn")?.addEventListener("click", () => setScalpChartOrderMode("order_sl"));
 $("#scalpChartPlanTpBtn")?.addEventListener("click", () => setScalpChartOrderMode("order_tp"));
@@ -4501,6 +4763,246 @@ setInterval(refreshTriggerStatus, 5000);
 setInterval(refreshWatchlist, 15000);
 setInterval(refreshAlerts, 10000);
 setInterval(refreshSchedulerStatus, 10000);
+
+// --- Market pulse / news panel -------------------------------------------
+
+function mnEscape(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function mnFmtNum(v, digits = 2) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  return Number(v).toLocaleString(undefined, {
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  });
+}
+
+function mnFmtPct(v, digits = 2) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  const sign = v > 0 ? "+" : "";
+  return `${sign}${Number(v).toFixed(digits)}%`;
+}
+
+function mnFmtAgo(iso) {
+  if (!iso) return "";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  const mins = Math.floor((Date.now() - t) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+function renderMarketNews(payload) {
+  const subtitle = $("#mnSubtitle");
+  const sources = $("#mnSources");
+  if (!payload) {
+    if (subtitle) subtitle.textContent = "unavailable";
+    return;
+  }
+  if (subtitle) {
+    subtitle.textContent = payload.fetched_at
+      ? `updated ${mnFmtAgo(payload.fetched_at)}`
+      : "no data";
+  }
+  if (sources) {
+    const ibkr = (payload.ibkr_providers || [])
+      .map((p) => p.code)
+      .join("+");
+    const ibkrTag = ibkr
+      ? `IBKR news: ${mnEscape(ibkr)}`
+      : "IBKR news: none entitled";
+    sources.innerHTML = (payload.sources || []).map(mnEscape).join(" · ")
+      + ` · <span class="mn-ibkr-tag ${ibkr ? "ok" : "off"}">${ibkrTag}</span>`;
+  }
+
+  // SPY trend
+  const spy = payload.spy || {};
+  const priceEl = $("#mnSpyPrice");
+  const changeEl = $("#mnSpyChange");
+  const rangeEl = $("#mnSpyRange");
+  if (priceEl) priceEl.textContent = spy.last != null ? `$${mnFmtNum(spy.last)}` : "—";
+  if (changeEl) {
+    const pct = spy.change_pct;
+    changeEl.textContent = pct != null
+      ? `${mnFmtPct(pct)}  (${spy.change > 0 ? "+" : ""}${mnFmtNum(spy.change)})`
+      : "—";
+    changeEl.classList.remove("up", "down", "flat");
+    changeEl.classList.add(spy.trend || "flat");
+  }
+  if (rangeEl) {
+    const parts = [];
+    if (spy.open != null) parts.push(`open ${mnFmtNum(spy.open)}`);
+    if (spy.day_low != null && spy.day_high != null) {
+      parts.push(`day ${mnFmtNum(spy.day_low)} – ${mnFmtNum(spy.day_high)}`);
+    }
+    if (spy.prior_close != null) parts.push(`prev ${mnFmtNum(spy.prior_close)}`);
+    rangeEl.textContent = parts.length ? parts.join(" · ") : "—";
+  }
+
+  // Sentiment
+  const sent = payload.sentiment || {};
+  const pill = $("#mnSentPill");
+  const scoreEl = $("#mnSentScore");
+  const breakdownEl = $("#mnSentBreakdown");
+  if (pill) {
+    pill.textContent = (sent.label || "neutral").toUpperCase();
+    pill.classList.remove("bullish", "bearish", "neutral");
+    pill.classList.add(sent.label || "neutral");
+  }
+  if (scoreEl) {
+    scoreEl.textContent = sent.score != null
+      ? `score ${sent.score > 0 ? "+" : ""}${sent.score.toFixed(2)}`
+      : "—";
+  }
+  if (breakdownEl) {
+    const parts = [];
+    if (sent.news_score != null) {
+      parts.push(`news ${sent.news_score > 0 ? "+" : ""}${sent.news_score.toFixed(2)}`);
+    }
+    if (sent.spy_score != null) {
+      parts.push(`SPY ${sent.spy_score > 0 ? "+" : ""}${sent.spy_score.toFixed(2)}`);
+    }
+    if (sent.headline_count != null) parts.push(`${sent.headline_count} headlines`);
+    breakdownEl.textContent = parts.length ? parts.join(" · ") : "—";
+  }
+
+  // Economic calendar
+  const calEl = $("#mnCalendar");
+  if (calEl) {
+    const events = payload.economic || [];
+    if (!events.length) {
+      calEl.innerHTML = '<div class="mn-empty muted small">No USD releases scheduled today.</div>';
+    } else {
+      const rows = events.map((e) => `
+        <tr class="mn-cal-row impact-${mnEscape(e.impact || "low")}">
+          <td class="mn-cal-time">${mnEscape(e.time_et || "all day")}</td>
+          <td class="mn-cal-title">
+            <span class="mn-cal-impact ${mnEscape(e.impact || "low")}" title="${mnEscape(e.impact || "low")} impact"></span>
+            ${mnEscape(e.title)}
+          </td>
+          <td class="mn-cal-val">${e.actual ? mnEscape(e.actual) : "—"}</td>
+          <td class="mn-cal-val muted">${e.forecast ? mnEscape(e.forecast) : "—"}</td>
+          <td class="mn-cal-val muted">${e.previous ? mnEscape(e.previous) : "—"}</td>
+        </tr>
+      `).join("");
+      calEl.innerHTML = `
+        <table class="mn-cal-table">
+          <thead>
+            <tr>
+              <th>Time (ET)</th><th>Event</th><th>Actual</th><th>Forecast</th><th>Prev</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
+  }
+
+  // Headlines (filter handled separately in renderMnHeadlines)
+  mnState.lastPayload = payload;
+  renderMnHeadlines();
+}
+
+const mnState = {
+  lastPayload: null,
+  minRelevancy: 0,
+};
+
+function mnRelBucket(score) {
+  if (score == null) return "unknown";
+  if (score >= 70) return "high";
+  if (score >= 40) return "mid";
+  return "low";
+}
+
+function renderMnHeadlines() {
+  const payload = mnState.lastPayload;
+  const headlinesEl = $("#mnHeadlinesList");
+  const countEl = $("#mnHeadlinesCount");
+  if (!payload || !headlinesEl) return;
+
+  const all = payload.headlines || [];
+  const min = mnState.minRelevancy || 0;
+  // Treat null relevancy as 0 so the filter still works when Ollama is off.
+  const filtered = min > 0
+    ? all.filter((h) => (h.relevancy ?? 0) >= min)
+    : all;
+
+  if (countEl) {
+    countEl.textContent = min > 0
+      ? `${filtered.length} of ${all.length}`
+      : `${all.length}`;
+  }
+
+  if (!filtered.length) {
+    headlinesEl.innerHTML = '<li class="mn-empty muted small">No headlines pass filter.</li>';
+    return;
+  }
+  headlinesEl.innerHTML = filtered.map((h) => {
+    let kind = "neutral";
+    if (h.sentiment > 0.05) kind = "bullish";
+    else if (h.sentiment < -0.05) kind = "bearish";
+    const inner = h.url
+      ? `<a href="${mnEscape(h.url)}" target="_blank" rel="noopener">${mnEscape(h.title)}</a>`
+      : mnEscape(h.title);
+    const relBadge = h.relevancy != null
+      ? `<span class="mn-rel-badge ${mnRelBucket(h.relevancy)}" title="Relevancy score">${h.relevancy}</span>`
+      : "";
+    return `
+      <li class="mn-headline">
+        <span class="mn-headline-pill ${kind}"></span>
+        <div class="mn-headline-body">
+          <div class="mn-headline-title">${relBadge}${inner}</div>
+          <div class="mn-headline-meta muted small">
+            ${mnEscape(h.source || "")} ${h.published ? `· ${mnFmtAgo(h.published)}` : ""}
+          </div>
+        </div>
+      </li>
+    `;
+  }).join("");
+}
+
+async function refreshMarketNews(force = false) {
+  try {
+    const url = force ? "/api/market-news?refresh=1" : "/api/market-news";
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    renderMarketNews(data);
+  } catch (e) {
+    const subtitle = $("#mnSubtitle");
+    if (subtitle) subtitle.textContent = `error: ${e.message || e}`;
+  }
+}
+
+const mnRefreshBtn = $("#mnRefreshBtn");
+if (mnRefreshBtn) {
+  mnRefreshBtn.addEventListener("click", () => {
+    mnRefreshBtn.disabled = true;
+    refreshMarketNews(true).finally(() => {
+      mnRefreshBtn.disabled = false;
+    });
+  });
+}
+
+const mnRelMin = $("#mnRelMin");
+const mnRelMinLabel = $("#mnRelMinLabel");
+if (mnRelMin) {
+  mnRelMin.addEventListener("input", () => {
+    mnState.minRelevancy = Number(mnRelMin.value) || 0;
+    if (mnRelMinLabel) mnRelMinLabel.textContent = String(mnState.minRelevancy);
+    renderMnHeadlines();
+  });
+}
+
+refreshMarketNews();
+setInterval(() => refreshMarketNews(false), 5 * 60 * 1000);
 
 $$("#results .tab").forEach((t) => {
   t.addEventListener("click", () => {

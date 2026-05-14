@@ -46,6 +46,7 @@ from scheduler import ScannerScheduler, SCAN_LOCK
 from latest_store import set_latest, get_latest
 from ibkr_client import IBKRClient
 from scalper import PaperTrader, ScalperEngine, ScalperStore, SpyFeed
+from market_news import get_market_news
 
 # One shared cache instance for the whole app.
 CACHE: Optional[ScannerCache] = ScannerCache(CONFIG.cache_db_path) if CONFIG.cache_enabled else None
@@ -319,6 +320,8 @@ class ScalperManualOrderRequest(BaseModel):
     # Optional SPY points entry→SL and entry→TP (same half-width each side).
     # Omit to use CONFIG.scalper_manual_default_level_points.
     level_points: Optional[float] = None
+    # Manual-only explicit option strike. Omit/blank for automatic selection.
+    strike_override: Optional[float] = None
 
 
 class ScalperPositionLevelsRequest(BaseModel):
@@ -382,6 +385,16 @@ def _clean(v: Any) -> Any:
     except ImportError:
         pass
     return v
+
+
+def _to_float_or_none(value: Any) -> Optional[float]:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(out) or math.isinf(out):
+        return None
+    return out
 
 
 def _parse_iso_datetime(value: Any) -> Optional[datetime]:
@@ -1125,6 +1138,7 @@ async def api_scalper_manual_order(req: ScalperManualOrderRequest) -> JSONRespon
                 entry_underlying_price=req.entry_underlying_price,
                 underlying_stop=req.underlying_stop,
                 underlying_target1=req.underlying_target1,
+                strike_override=req.strike_override,
             )
         else:
             result = await SCALPER_ENGINE.manual_buy(
@@ -1132,6 +1146,7 @@ async def api_scalper_manual_order(req: ScalperManualOrderRequest) -> JSONRespon
                 quantity=qty,
                 trail_sl=bool(req.trail_sl),
                 level_points=req.level_points,
+                strike_override=req.strike_override,
             )
         return JSONResponse(_clean(result))
 
@@ -1147,6 +1162,17 @@ async def api_scalper_manual_order(req: ScalperManualOrderRequest) -> JSONRespon
         return JSONResponse(_clean(result))
 
     return JSONResponse({"ok": False, "error": "action must be BUY, SELL, or CANCEL_LIMIT"})
+
+
+@app.get("/api/scalper/manual-strikes")
+async def api_scalper_manual_strikes(side: str = "C") -> JSONResponse:
+    """Nearby option strikes for the manual chart order selector."""
+    if not CONFIG.scalper_enabled:
+        return JSONResponse({"ok": False, "error": "scalper disabled"})
+    if SCALPER_ENGINE is None:
+        return JSONResponse({"ok": False, "error": "scalper engine unavailable"})
+    result = await SCALPER_ENGINE.manual_strike_choices(right=side)
+    return JSONResponse(_clean(result))
 
 
 @app.get("/api/scalper/chart")
@@ -1229,12 +1255,27 @@ def _scalper_trade_brief(payload: Dict[str, Any]) -> Dict[str, Any]:
     exp = (c.get("expiry") or "").strip()
     lab_parts = [str(x) for x in (exp, strike, right) if x not in (None, "")]
     lab = " ".join(lab_parts) if lab_parts else str(payload.get("id"))
+    realized = float(payload.get("realized_pnl_usd") or 0.0)
+    entry_fill = _to_float_or_none(payload.get("entry_fill_price"))
+    qty_initial = int(payload.get("qty_initial") or 0)
+    cost_basis = (
+        float(entry_fill) * max(qty_initial, 0) * 100.0
+        if entry_fill is not None and entry_fill > 0 and qty_initial > 0
+        else None
+    )
+    return_pct = (
+        (realized / cost_basis) * 100.0
+        if cost_basis is not None and cost_basis > 0
+        else None
+    )
     return {
         "id": payload.get("id"),
         "strategy": payload.get("strategy"),
         "direction": payload.get("direction"),
         "manual": bool(payload.get("manual")),
-        "realized_pnl_usd": float(payload.get("realized_pnl_usd") or 0.0),
+        "realized_pnl_usd": realized,
+        "return_pct": return_pct,
+        "cost_basis_usd": cost_basis,
         "close_reason": payload.get("close_reason"),
         "entry_ts": payload.get("entry_ts"),
         "close_ts": payload.get("close_ts"),
@@ -1268,9 +1309,23 @@ async def api_scalper_trades_calendar(
         day = _scalper_calendar_day_key(raw)
         if day is None or not day.startswith(prefix):
             continue
-        b = days.setdefault(day, {"pnl": 0.0, "trades": 0})
-        b["pnl"] += float(raw.get("realized_pnl_usd") or 0.0)
+        b = days.setdefault(
+            day,
+            {"pnl": 0.0, "trades": 0, "return_sum_pct": 0.0, "return_count": 0},
+        )
+        brief = _scalper_trade_brief(raw)
+        b["pnl"] += float(brief.get("realized_pnl_usd") or 0.0)
         b["trades"] += 1
+        ret = brief.get("return_pct")
+        if ret is not None:
+            b["return_sum_pct"] += float(ret)
+            b["return_count"] += 1
+    for b in days.values():
+        count = int(b.get("return_count") or 0)
+        b["avg_return_pct"] = (
+            float(b.get("return_sum_pct") or 0.0) / count
+            if count > 0 else None
+        )
     return JSONResponse(_clean({
         "ok": True,
         "year": year,
@@ -1526,6 +1581,31 @@ async def api_scalper_test_order() -> JSONResponse:
             pass
 
     return JSONResponse(result)
+
+
+@app.get("/api/market-news")
+async def api_market_news(refresh: bool = False) -> JSONResponse:
+    """Market news, sentiment, today's economic calendar, and SPY day trend.
+
+    Cached for 5 minutes; pass ``?refresh=1`` to force a re-fetch.
+    """
+    try:
+        payload = await get_market_news(
+            ibkr_client=SCALPER_CLIENT,
+            scalper_feed=SCALPER_FEED,
+            force_refresh=refresh,
+            relevancy_enabled=CONFIG.news_relevancy_enabled,
+            ollama_base_url=CONFIG.ollama_base_url,
+            ollama_model=CONFIG.ollama_model,
+            ollama_timeout_s=CONFIG.ollama_timeout_s,
+        )
+        return JSONResponse(payload.to_dict())
+    except Exception as e:  # noqa: BLE001
+        log.warning("market-news fetch failed: %s", e)
+        return JSONResponse(
+            {"error": str(e), "headlines": [], "economic": [], "sentiment": None},
+            status_code=200,
+        )
 
 
 @app.get("/api/health")
